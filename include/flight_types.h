@@ -69,17 +69,23 @@ enum class ActuatorChannel : uint8_t {
   CommonArm, // HEAT_ARM. 두 채널 공통 전원 스위치
 };
 
+// Valid tilt is the angle in degrees between BNO085 -Y and upward vertical.
+inline constexpr float kTiltUnavailableDeg = -1.0f;
+
 struct SensorSample {
   uint32_t timestampMs = 0;
+  uint32_t barometerTimestampMs = 0;
   float accelerationG = 1.0f;
   float altitudeM = 0.0f;
   float verticalVelocityMps = 0.0f;
-  float tiltDeg = 0.0f;
+  float tiltDeg = kTiltUnavailableDeg;
   float integratedVelocityMps = 0.0f;
   float batteryV = 0.0f;
   bool imuValid = false;
   bool barometerValid = false;
   bool separationDetected = false;
+  bool peripheralsReady = true;
+  bool initializationFailed = false;
 };
 
 enum class SensorSource : uint8_t { Imu, Barometer, Power, StageLink };
@@ -90,7 +96,7 @@ struct SensorMessage {
   SensorSource source = SensorSource::Imu;
   uint32_t timestampMs = 0;
   float accelerationG = 1.0f;
-  float tiltDeg = 0.0f;
+  float tiltDeg = kTiltUnavailableDeg;
   float integratedVelocityMps = 0.0f;
   float altitudeM = 0.0f;
   float verticalVelocityMps = 0.0f;
@@ -115,6 +121,7 @@ struct FlightSnapshot {
   bool ignitionPermanentlyInhibited = true;  // 2단 점화 미사용. 항상 true
   bool separationSeen = false;
   bool heaterArmed = false;
+  bool fastDescent = false;
   uint32_t droppedLogFrames = 0;
   uint32_t droppedTelemetryFrames = 0;
 };

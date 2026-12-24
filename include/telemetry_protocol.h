@@ -69,6 +69,7 @@ constexpr uint8_t kImuValid = 1 << 2;
 constexpr uint8_t kBarometerValid = 1 << 3;
 constexpr uint8_t kArmed = 1 << 4;
 constexpr uint8_t kStageLinkPresentAtBoot = 1 << 5;
+constexpr uint8_t kFastDescent = 1 << 6;
 }  // namespace StatusFlag
 
 // 24 바이트. 전체 프레임 32 바이트.

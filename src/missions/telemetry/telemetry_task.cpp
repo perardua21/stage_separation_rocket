@@ -47,12 +47,14 @@ void TelemetryTask::sendTelemetry(const FlightSnapshot& frame) {
   if (frame.heaterArmed) payload.flags |= StatusFlag::kHeaterArmed;
   if (frame.sensor.imuValid) payload.flags |= StatusFlag::kImuValid;
   if (frame.sensor.barometerValid) payload.flags |= StatusFlag::kBarometerValid;
-  if (frame.state != FlightState::Init && frame.state != FlightState::Safe) {
+  if (frame.state != FlightState::Init && frame.state != FlightState::Safe &&
+      frame.state != FlightState::Fault) {
     payload.flags |= StatusFlag::kArmed;
   }
   if (stats_.stageLinkPresentAtBoot) {
     payload.flags |= StatusFlag::kStageLinkPresentAtBoot;
   }
+  if (frame.fastDescent) payload.flags |= StatusFlag::kFastDescent;
   payload.altitudeM = frame.sensor.altitudeM;
   payload.verticalVelocityCmps =
       scaleToInt16(frame.sensor.verticalVelocityMps, 100.0f);
@@ -141,6 +143,7 @@ void TelemetryTask::run() {
   digitalWrite(BoardPins::kE22M1, LOW);
   radio_.begin(BoardPins::kE22Baud, SERIAL_8N1, BoardPins::kE22Rx,
                BoardPins::kE22Tx);
+  stats_.radioStartup = RuntimeStats::Startup::Ready;
 
   // 1단과 2단이 같은 순간에 송신하지 않도록 슬롯을 밀어 둔다.
   const uint32_t slotOffsetMs = role_ == VehicleRole::Booster
@@ -150,6 +153,8 @@ void TelemetryTask::run() {
 
   FlightSnapshot frame;
   uint32_t lastSendMs = 0;
+  uint32_t lastGroundBeaconMs = 0;
+  bool groundBeaconSent = false;
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
     pollRadio();
@@ -160,7 +165,15 @@ void TelemetryTask::run() {
       // 깊이 1 의 덮어쓰기 큐는 최신값 우편함이다. 텔레메트리가 느려도
       // FSM 을 막지 않고, FSM 상태를 동시에 읽지도 않는다.
       if (xQueuePeek(channels_.telemetry, &frame, 0) == pdTRUE) {
-        sendTelemetry(frame);
+        const bool onGround = frame.state == FlightState::Ground;
+        if (!onGround || !groundBeaconSent ||
+            nowMs - lastGroundBeaconMs >= 1000) {
+          sendTelemetry(frame);
+          if (onGround) {
+            lastGroundBeaconMs = nowMs;
+            groundBeaconSent = true;
+          }
+        }
         writeCsvRow(Serial, frame);  // USB 콘솔용 사람이 읽는 형식
       }
     }

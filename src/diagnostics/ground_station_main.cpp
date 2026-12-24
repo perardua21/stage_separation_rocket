@@ -55,14 +55,15 @@ void printTelemetry(telemetry::NodeId source,
   using namespace telemetry;
   const char* who = source == NodeId::Stage1 ? "S1" : "S2";
   // 상태 비트를 한눈에 보이게 깐다.
-  char flags[7];
+  char flags[8];
   flags[0] = (p.flags & StatusFlag::kArmed) ? 'A' : '-';
   flags[1] = (p.flags & StatusFlag::kHeaterArmed) ? 'H' : '-';
   flags[2] = (p.flags & StatusFlag::kSeparated) ? 'S' : '-';
   flags[3] = (p.flags & StatusFlag::kImuValid) ? 'I' : '-';
   flags[4] = (p.flags & StatusFlag::kBarometerValid) ? 'B' : '-';
   flags[5] = (p.flags & StatusFlag::kStageLinkPresentAtBoot) ? 'L' : '-';
-  flags[6] = '\0';
+  flags[6] = (p.flags & StatusFlag::kFastDescent) ? 'V' : '-';
+  flags[7] = '\0';
 
   Serial.printf(
       "%s %8lu %-10s %-18s [%s] alt=%7.1fm vz=%6.1f a=%5.2fg max=%6.1fm "

@@ -26,5 +26,5 @@ constexpr VehicleRole kBuildRole = VehicleRole::Booster;
 constexpr VehicleRole kBuildRole = VehicleRole::Sustainer;
 #define NURA_ROLE_NAME "STAGE-2 SUSTAINER"
 #else
-#error "Vehicle role is not set. Use one of: -e bench_s1, -e bench_s2, -e flight_s1, -e flight_s2."
+#error "Vehicle role is not set. Build with -e flight_s1 or -e flight_s2."
 #endif

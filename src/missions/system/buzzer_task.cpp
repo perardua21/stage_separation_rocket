@@ -15,6 +15,8 @@ void beep(uint32_t onMs) {
 }  // namespace
 
 void BuzzerTask::playRoleCue(VehicleRole role) {
+  if constexpr (kMuted) return;
+
   if (role == VehicleRole::Booster) {
     beep(600);  // 1단: 길게 한 번
   } else {
@@ -25,6 +27,8 @@ void BuzzerTask::playRoleCue(VehicleRole role) {
 }
 
 bool BuzzerTask::start(BaseType_t core) {
+  if constexpr (kMuted) return true;
+
   return xTaskCreatePinnedToCore(entry, "buzzer", 2048, this, 1, nullptr,
                                  core) == pdPASS;
 }
@@ -35,12 +39,16 @@ void BuzzerTask::entry(void* context) {
 
 void BuzzerTask::run() {
   uint32_t phaseMs = 0;
+  FlightState previousState = FlightState::Init;
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
     const FlightState state = static_cast<FlightState>(stats_.currentState);
     bool on = false;
 
     switch (state) {
+      case FlightState::Safe:
+        on = previousState == FlightState::Init;
+        break;
       case FlightState::Armed:
         on = phaseMs % 2000 < 80;
         break;
@@ -56,6 +64,7 @@ void BuzzerTask::run() {
     }
 
     digitalWrite(BoardPins::kBuzzer, on ? HIGH : LOW);
+    previousState = state;
     phaseMs += kPeriodMs;
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(kPeriodMs));
   }

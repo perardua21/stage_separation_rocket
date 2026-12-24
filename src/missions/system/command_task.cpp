@@ -2,6 +2,10 @@
 
 #include <Arduino.h>
 
+const char* CommandTask::usage() {
+  return "commands: arm | disarm | sep (ARM also via LoRa)";
+}
+
 bool CommandTask::start(BaseType_t core) {
   return xTaskCreatePinnedToCore(entry, "console", 3072, this, 1, nullptr,
                                  core) == pdPASS;
@@ -28,7 +32,7 @@ void CommandTask::run() {
           xQueueSend(channels_.command, &command, 0);
           Serial.printf("bench command accepted: %s\n", line.c_str());
         } else if (line.length() > 0) {
-          Serial.println("commands: arm | disarm | sep");
+          Serial.println(usage());
         }
         line = "";
       } else if (line.length() < 31) {

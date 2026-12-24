@@ -1,14 +1,12 @@
 #include "missions/logging/flight_log_task.h"
 
 #include "board_pins.h"
+#include "flight_config.h"
 
-namespace {
-void writeCsvHeader(File& file) {
-  file.println("ms,role,state,reason,accel_g,alt_m,vel_mps,tilt_deg,"
-               "integrated_vel_mps,battery_v,max_alt_m,log_drop,tlm_drop,"
-               "sep,heat_arm");
-}
-}  // namespace
+#if defined(NURA_INDOOR_NO_SD) && NURA_INDOOR_NO_SD && \
+    defined(NURA_ENABLE_HEATER_OUTPUTS) && NURA_ENABLE_HEATER_OUTPUTS
+#error "The SD-free indoor test requires heater outputs to be disabled."
+#endif
 
 void writeCsvRow(Print& out, const FlightSnapshot& frame) {
   out.printf("%lu,%s,%s,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%lu,%lu,%u,%u\n",
@@ -34,23 +32,63 @@ void FlightLogTask::entry(void* context) {
 }
 
 void FlightLogTask::run() {
+  File file;
+#if defined(NURA_INDOOR_NO_SD) && NURA_INDOOR_NO_SD
+  Serial.println("[SD] skipped (INDOOR TEST; USB logs)");
+  stats_.sdStartup = RuntimeStats::Startup::Skipped;
+#else
   sdSpi_.begin(BoardPins::kSdSck, BoardPins::kSdMiso, BoardPins::kSdMosi,
                BoardPins::kSdCs);
   const bool sdReady = SD.begin(BoardPins::kSdCs, sdSpi_, 16000000);
   Serial.printf("[SD] %s\n", sdReady ? "mounted" : "NOT MOUNTED");
-  File file;
   if (sdReady) {
     file = SD.open("/flight.csv", FILE_APPEND);
-    if (file && file.size() == 0) writeCsvHeader(file);
-    if (!file) Serial.println("[SD] /flight.csv open FAILED");
+    if (!file) {
+      Serial.println("[SD] /flight.csv open FAILED");
+    } else if (file.size() == 0) {
+      file.println("ms,role,state,reason,accel_g,alt_m,vel_mps,tilt_deg,"
+                   "integrated_vel_mps,battery_v,max_alt_m,log_drop,tlm_drop,"
+                   "sep,heat_arm");
+    }
   }
+  stats_.sdStartup = file ? RuntimeStats::Startup::Ready
+                          : RuntimeStats::Startup::Failed;
+#endif
 
   FlightSnapshot frame;
   uint32_t rowsSinceFlush = 0;
+  uint32_t lastWriteMs = 0;
+  uint32_t groundStartMs = 0;
+  bool onGround = false;
+  FlightState lastWrittenState = FlightState::Init;
   for (;;) {
-    if (xQueueReceive(channels_.log, &frame, portMAX_DELAY) != pdTRUE) continue;
+    const TickType_t wait = file && onGround
+                               ? pdMS_TO_TICKS(FlightConfig::kDescentLogPeriodMs)
+                               : portMAX_DELAY;
+    if (xQueueReceive(channels_.log, &frame, wait) != pdTRUE) {
+      if (file && onGround &&
+          millis() - groundStartMs >= FlightConfig::kGroundLogMs) {
+        file.close();
+      }
+      continue;
+    }
+    if (frame.state == FlightState::Ground && !onGround) {
+      onGround = true;
+      groundStartMs = frame.timestampMs;
+    }
+    if (onGround && frame.timestampMs - groundStartMs >= FlightConfig::kGroundLogMs) {
+      if (file) file.close();
+      continue;
+    }
+    if ((frame.state == FlightState::Deploy || frame.state == FlightState::Ground) &&
+        frame.state == lastWrittenState &&
+        frame.timestampMs - lastWriteMs < FlightConfig::kDescentLogPeriodMs) {
+      continue;
+    }
     if (file) {
       writeCsvRow(file, frame);
+      lastWrittenState = frame.state;
+      lastWriteMs = frame.timestampMs;
       // 화약이 터지는 구간에서는 전원이 끊길 수 있으므로 매 줄 flush 한다.
       if (frame.state == FlightState::Apogee || ++rowsSinceFlush >= 20) {
         file.flush();

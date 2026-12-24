@@ -7,14 +7,15 @@
 
 class FlightLogTask {
  public:
-  explicit FlightLogTask(RuntimeChannels& channels)
-      : channels_(channels), sdSpi_(HSPI) {}
+  FlightLogTask(RuntimeChannels& channels, RuntimeStats& stats)
+      : channels_(channels), stats_(stats), sdSpi_(HSPI) {}
   bool start(BaseType_t core);
 
  private:
   static void entry(void* context);
   void run();
   RuntimeChannels& channels_;
+  RuntimeStats& stats_;
   SPIClass sdSpi_;
 };
 

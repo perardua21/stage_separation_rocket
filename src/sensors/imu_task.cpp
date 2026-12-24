@@ -3,10 +3,7 @@
 #include <Arduino.h>
 #include <math.h>
 
-#if defined(NURA_BENCH_SAFE)
-#include "diagnostics/mount_tilt.h"
-#include "diagnostics/tilt_log_math.h"
-#endif
+#include <cmath>
 
 namespace {
 constexpr uint32_t kPeriodMs = 10;
@@ -34,9 +31,71 @@ Vec3 normalized(const Vec3& v) {
   return length < 0.001f ? Vec3{1.0f, 0.0f, 0.0f}
                          : Vec3{v.x / length, v.y / length, v.z / length};
 }
-float clampUnit(float value) {
-  return value < -1.0f ? -1.0f : (value > 1.0f ? 1.0f : value);
+// Estimate upward vertical from a stationary accelerometer window.
+namespace mount_tilt {
+float fromUpDeg(float x, float y, float z) {
+  return std::atan2(std::hypot(x, z), -y) * 57.2957795f;
 }
+
+bool gravityLike(float x, float y, float z) {
+  const float norm = std::hypot(std::hypot(x, y), z);
+  return norm >= 8.5f && norm <= 11.0f;
+}
+
+struct Window {
+  float sum[3]{}, low[3]{}, high[3]{};
+  unsigned count = 0;
+
+  void add(float x, float y, float z) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
+    const float sample[]{x, y, z};
+    for (int i = 0; i < 3; ++i) {
+      if (!count || sample[i] < low[i]) low[i] = sample[i];
+      if (!count || sample[i] > high[i]) high[i] = sample[i];
+      sum[i] += sample[i];
+    }
+    ++count;
+  }
+
+  bool estimate(float& angleDeg) const {
+    if (count < 5) return false;
+    for (int i = 0; i < 3; ++i)
+      if (high[i] - low[i] >= 0.7f) return false;
+    const float x = sum[0] / count, y = sum[1] / count, z = sum[2] / count;
+    if (!gravityLike(x, y, z)) return false;
+    angleDeg = fromUpDeg(x, y, z);
+    return true;
+  }
+};
+}  // namespace mount_tilt
+
+namespace tilt {
+struct Vec { float x, y, z; };
+struct Quat { float w, x, y, z; };
+
+float dot(Vec a, Vec b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+Vec cross(Vec a, Vec b) {
+  return {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
+}
+bool normalize(Quat& q) {
+  const float n = std::sqrt(q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z);
+  if (!std::isfinite(n) || n < 0.5f || n > 1.5f) return false;
+  q = {q.w/n, q.x/n, q.y/n, q.z/n};
+  return true;
+}
+Vec rotate(Quat q, Vec v) {
+  const Vec u{q.x, q.y, q.z};
+  const Vec c = cross(u, v);
+  const Vec d = cross(u, c);
+  return {v.x + 2*(q.w*c.x+d.x), v.y + 2*(q.w*c.y+d.y),
+          v.z + 2*(q.w*c.z+d.z)};
+}
+float mountAngle(Quat q, Vec up) {
+  const Vec mount = rotate(q, {0, -1, 0});
+  const Vec c = cross(mount, up);
+  return std::atan2(std::sqrt(dot(c,c)), dot(mount,up)) * 57.2957795f;
+}
+}  // namespace tilt
 }  // namespace
 
 bool ImuTask::start(BaseType_t core) {
@@ -48,6 +107,8 @@ void ImuTask::entry(void* context) { static_cast<ImuTask*>(context)->run(); }
 
 void ImuTask::run() {
   const bool ready = imu_.begin();
+  stats_.imuStartup = ready ? RuntimeStats::Startup::Ready
+                            : RuntimeStats::Startup::Failed;
   Serial.printf("[IMU] BNO085 initialization %s\n", ready ? "PASS" : "FAIL");
   const uint32_t baselineStartMs = millis();
   uint32_t lastSampleMs = baselineStartMs;
@@ -55,7 +116,6 @@ void ImuTask::run() {
   Vec3 launchVerticalWorld{1.0f, 0.0f, 0.0f};
   bool launchReferenceCaptured = false;
   float integratedVelocityMps = 0.0f;
-#if defined(NURA_BENCH_SAFE)
   mount_tilt::Window tiltWindow;
   uint32_t lastTiltSampleMs = baselineStartMs;
   uint32_t lastTiltWindowMs = baselineStartMs;
@@ -64,11 +124,8 @@ void ImuTask::run() {
   bool tiltReferenceReady = false;
   bool tiltReferenceLost = false;
   bool tiltOrientationValid = false;
-  tilt_log::Quat tiltOrientation{};
-  tilt_log::Vec tiltUp{};
-  // Negative is outside [0, 180] and survives the existing CSV/E22 formats.
-  constexpr float kBenchTiltUnavailable = -1.0f;
-#endif
+  tilt::Quat tiltOrientation{};
+  tilt::Vec tiltUp{};
 
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
@@ -97,7 +154,6 @@ void ImuTask::run() {
 
       const Vec3 acceleration{reading.accelXMps2, reading.accelYMps2,
                               reading.accelZMps2};
-#if defined(NURA_BENCH_SAFE)
       if (reading.orientationValid && reading.orientationEpoch != tiltEpoch) {
         tiltEpoch = reading.orientationEpoch;
         tiltReferenceLost = tiltReferenceLost || tiltReferenceReady;
@@ -108,54 +164,40 @@ void ImuTask::run() {
                          reading.quaternionY, reading.quaternionZ};
       tiltOrientationRxMs = reading.orientationRxMs;
       tiltOrientationValid = reading.orientationValid &&
-                             tilt_log::normalize(tiltOrientation);
+                             tilt::normalize(tiltOrientation);
       tiltWindow.add(acceleration.x, acceleration.y, acceleration.z);
       lastTiltSampleMs = nowMs;
-#else
-      const Vec3 currentAxis =
-          normalized(rotate(orientation, {1.0f, 0.0f, 0.0f}));
-#endif
       SensorMessage message;
       message.source = SensorSource::Imu;
       message.timestampMs = reading.sampleMs;
       message.accelerationG = norm(acceleration) / kGravityMps2;
-#if defined(NURA_BENCH_SAFE)
       const bool tiltFresh = tiltOrientationValid &&
                              millis() - tiltOrientationRxMs <= 150;
       message.tiltDeg = tiltReferenceReady && tiltFresh
-                            ? tilt_log::mountAngle(tiltOrientation, tiltUp)
-                            : kBenchTiltUnavailable;
-#else
-      message.tiltDeg = launchReferenceCaptured
-                            ? acosf(clampUnit(dot(currentAxis,
-                                                  launchVerticalWorld))) *
-                                  180.0f / PI
-                            : 0.0f;
-#endif
+                            ? tilt::mountAngle(tiltOrientation, tiltUp)
+                            : kTiltUnavailableDeg;
       message.integratedVelocityMps = integratedVelocityMps;
       message.valid = reading.orientationValid && launchReferenceCaptured;
       if (xQueueSend(channels_.sensor, &message, 0) != pdTRUE) {
         ++stats_.droppedSensorSamples;
       }
     }
-#if defined(NURA_BENCH_SAFE)
     if (nowMs - lastTiltWindowMs >= 1000) {
       lastTiltWindowMs = nowMs;
       float angleDeg = 0;
       if (nowMs - lastTiltSampleMs <= 250 && tiltWindow.estimate(angleDeg)) {
         if (!tiltReferenceReady && !tiltReferenceLost && tiltOrientationValid &&
             millis() - tiltOrientationRxMs <= 150) {
-          tilt_log::Vec up{tiltWindow.sum[0], tiltWindow.sum[1], tiltWindow.sum[2]};
-          const float length = sqrtf(tilt_log::dot(up, up));
+          tilt::Vec up{tiltWindow.sum[0], tiltWindow.sum[1], tiltWindow.sum[2]};
+          const float length = sqrtf(tilt::dot(up, up));
           up = {up.x / length, up.y / length, up.z / length};
-          tiltUp = tilt_log::rotate(tiltOrientation, up);
+          tiltUp = tilt::rotate(tiltOrientation, up);
           tiltReferenceReady = true;
-          Serial.println("[IMU] bench vertical reference captured");
+          Serial.println("[IMU] log vertical reference captured");
         }
       }
       tiltWindow = {};
     }
-#endif
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(kPeriodMs));
   }
 }

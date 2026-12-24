@@ -15,10 +15,8 @@ struct Bno085Reading {
   float quaternionY = 0.0f;
   float quaternionZ = 0.0f;
   bool orientationValid = false;
-#if defined(NURA_AXIS_TILT_DIAG) || defined(NURA_BENCH_SAFE)
   uint32_t orientationRxMs = 0;
   uint32_t orientationEpoch = 0;
-#endif
 };
 
 class ILowGImu {
@@ -42,7 +40,5 @@ class Bno085Hal final : public ILowGImu {
 
   Adafruit_BNO08x device_;
   Bno085Reading latest_;
-#if defined(NURA_AXIS_TILT_DIAG) || defined(NURA_BENCH_SAFE)
   uint32_t resetCount_ = 0;
-#endif
 };

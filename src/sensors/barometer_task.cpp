@@ -2,6 +2,9 @@
 
 #include <Arduino.h>
 
+#include <algorithm>
+#include <array>
+
 namespace {
 constexpr uint32_t kPeriodMs = 50;
 constexpr uint32_t kBaselineDurationMs = 10000;
@@ -20,9 +23,11 @@ void BarometerTask::entry(void* context) {
 
 void BarometerTask::run() {
   const bool ready = barometer_.begin();
+  stats_.barometerStartup = ready ? RuntimeStats::Startup::Ready
+                                  : RuntimeStats::Startup::Failed;
 
   // 1) 전원 투입 직후의 초기 영점. 이게 끝날 때까지 기압은 invalid 다.
-  uint32_t initialStartMs = millis();
+  uint32_t initialStartMs = 0;
   bool haveBaseline = false;
   uint32_t initialSamples = 0;
   float initialSumM = 0.0f;
@@ -39,6 +44,9 @@ void BarometerTask::run() {
   float filteredAltitudeM = 0.0f;
   float previousAltitudeM = 0.0f;
   uint32_t previousSampleMs = 0;
+  std::array<float, 3> recentAltitudes{};
+  size_t nextAltitude = 0;
+  bool seedMedian = true;
 
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
@@ -68,10 +76,8 @@ void BarometerTask::run() {
       float verticalVelocityMps = 0.0f;
 
       if (!haveBaseline) {
-#if defined(NURA_BENCH_SAFE)
         // Give the baseline its full window after the HAL startup warmup.
         if (initialSamples == 0) initialStartMs = reading.sampleMs;
-#endif
         initialSumM += reading.absoluteAltitudeM;
         ++initialSamples;
         if (nowMs - initialStartMs >= kBaselineDurationMs &&
@@ -92,15 +98,24 @@ void BarometerTask::run() {
             filteredAltitudeM = reading.absoluteAltitudeM - baselineAltitudeM;
             previousAltitudeM = filteredAltitudeM;
             previousSampleMs = 0;
+            seedMedian = true;
             Serial.printf("[BARO] re-zero done = %.2f m abs\n",
                           baselineAltitudeM);
           }
         }
 
-        const float relativeAltitudeM =
-            reading.absoluteAltitudeM - baselineAltitudeM;
+        const float relativeAltitudeM = reading.absoluteAltitudeM - baselineAltitudeM;
+        if (seedMedian) {
+          recentAltitudes.fill(relativeAltitudeM);
+          nextAltitude = 0;
+          seedMedian = false;
+        }
+        recentAltitudes[nextAltitude] = relativeAltitudeM;
+        nextAltitude = (nextAltitude + 1) % recentAltitudes.size();
+        auto sorted = recentAltitudes;
+        std::sort(sorted.begin(), sorted.end());
         filteredAltitudeM =
-            0.25f * relativeAltitudeM + 0.75f * filteredAltitudeM;
+            0.25f * sorted[1] + 0.75f * filteredAltitudeM;
         if (previousSampleMs != 0 && reading.sampleMs > previousSampleMs) {
           verticalVelocityMps =
               (filteredAltitudeM - previousAltitudeM) /

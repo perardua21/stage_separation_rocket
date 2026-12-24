@@ -1,18 +1,24 @@
-# 2단 로켓 에비오닉스 FreeRTOS 벤치 프로토타입
+# 2단 로켓 에비오닉스 FreeRTOS 펌웨어
 
-이 프로젝트는 제공된 ESP32-S3 PCB에서 센서 수집, 1단 및 2단 상태머신,
-microSD 로그, E22 텔레메트리의 기본 흐름을 확인하기 위한 벤치 전용
-프로토타입이다. 현재 빌드는 모든 히터 출력을 전기적으로 LOW에 고정한다.
-점화기나 사출 장치를 연결하지 말고 LED 또는 멀티미터로 먼저 검증해야 한다.
+ESP32-S3 PCB용 펌웨어로, 센서 수집, 1단 및 2단 상태머신, microSD 로그,
+E22 텔레메트리와 액추에이터 출력을 처리한다. 현재 `flight_s1`과
+`flight_s2`는 실내 기능 시험용으로 히터 출력 핀을 OFF로 유지하고 요청을
+`[PYRO BLOCKED]`로 출력한다. 주변장치만 점검할 때는 `pcb_bringup`을 사용한다.
+부팅 배너에 `OUTPUTS : BLOCKED (INDOOR TEST)`가 표시된다. 이 설정에서
+로그의 `heat_arm`은 상태머신의 출력 요청을 나타낸다.
+실내 시험 중에는 부저를 끄며 부팅 시 `buzzer: MUTED (INDOOR TEST)`를 표시한다.
+현재 두 비행 환경은 SD 카드 없이 USB 로그로 점검하도록 설정되어 있다. 부팅 시
+`[SD] skipped (INDOOR TEST; USB logs)`가 표시되고 IMU와 기압계가 준비되면
+`SAFE`로 진입한다.
 
 ## 현재 구현 범위
 
 - ESP32-S3의 FreeRTOS 태스크와 큐를 직접 사용한다.
 - BNO085를 100 Hz로, BMP388을 20 Hz로 읽는다.
-- 부스터와 서스테이너 상태머신을 J7 단계 식별 점퍼로 선택한다.
+- 1단 부스터와 2단 서스테이너 역할은 빌드 환경으로 선택한다.
 - 상태머신이 만든 동일한 스냅샷을 별도 로그 큐와 텔레메트리 큐에 복사한다.
 - microSD에 `flight.csv`를 기록하고 E22 UART와 USB 시리얼로 5 Hz 전송한다.
-- USB 시리얼의 벤치 명령으로 PCB에 없는 입력을 흉내 낸다.
+- 두 비행 보드는 LoRa와 USB 시리얼에서 아밍 명령을 받는다.
 - 상태머신 코어는 Arduino와 독립적으로 호스트에서 테스트할 수 있다.
 
 ## 큐 구조
@@ -47,13 +53,19 @@ USB console task --> command queue --> state-machine task
 src/main.cpp
   -> app/flight_controller_app
        -> hal/{bno085,bmp388,battery_voltage}_hal
-       -> sensors/{imu,barometer,power_sense}_task
-       -> missions/flight/fsm_task -> core/flight_state_machine
+       -> sensors/{imu,barometer,power_sense,stage_link}_task
+       -> missions/flight/fsm_task -> core/{booster,sustainer}_state_machine
        -> missions/logging/flight_log_task
        -> missions/telemetry/telemetry_task
        -> missions/system/{actuator,command}_task
-       -> hal/bench_actuator_output
+       -> hal/flight_actuator_output
 ```
+
+1단 전이 조건과 시간은 [booster_state_machine.cpp](src/core/booster_state_machine.cpp),
+2단은 [sustainer_state_machine.cpp](src/core/sustainer_state_machine.cpp)에서 수정한다.
+상태 갱신, 착지 판정과 액추에이터 시퀀스는
+[flight_state_machine.cpp](src/core/flight_state_machine.cpp)를 공유한다.
+두 단에 같이 적용하는 임계값은 [flight_config.h](include/flight_config.h)에 있다.
 
 ## PCB 연결
 
@@ -69,42 +81,48 @@ src/main.cpp
 | E22 TX / RX | 17 / 18 | CPU_E22_UART_TX / RX |
 | 히터 채널 1 / 2 / 공통 허가 | 3 / 7 / 48 | HEAT_IN1 / HEAT_IN2 / HEAT_ARM |
 | 배터리 ADC | 1 | CPU_BAT_ADC |
-| 단계 식별 J7 | 2 | STAGE_ID |
+| 분리 감지 J7 | 2 | STAGE_ID |
 
-인계 BOM과 `assembly_extra.csv` 기준으로 J7 개방은 1단 부스터, J7을 GND에
-연결한 상태는 2단 서스테이너다. BNO085가
-달린 PCB의 `+X` 방향을 로켓 종축으로 가정한다. 두 가정 모두 실제 기구 조립
-방향과 대조해 확인해야 한다.
+J7은 두 보드의 연결 상태를 감지한다. 상태머신, CSV 로그, E22 텔레메트리는
+BNO085의 `−Y`축이 위쪽 수직과 이루는 각도를 공유한다. 종축 가속도 적분의
+기준은 BNO085의 초기 `+X` 방향이다. 두 축을 실제 기구 조립 방향과 대조해 확인해야 한다.
 
 ## 빌드와 업로드
 
-PlatformIO가 설치된 환경에서 다음을 실행한다.
+보드에 맞춰 빌드 환경을 지정한다. 기본 환경은 호스트용 `native`다.
 
 ```bash
-pio run -e bench
-pio run -e bench -t upload
-pio device monitor -b 115200
+pio run -e flight_s1
+pio run -e flight_s2
 ```
 
-부팅 후 PCB를 움직이지 않고 10초간 기준고도와 초기 자세를 잡는다. 이후
-USB 시리얼에서 다음 벤치 명령을 사용할 수 있다.
+업로드 전 점검 항목은 [platformio.ini](platformio.ini)에 있다. 대상 환경에
+`-t upload -t monitor`를 붙여 업로드하고, PCB 표기와 부팅 배너의 `ROLE`을
+대조한다. 부저를 켠 빌드에서는 1단은 길게 한 번, 2단은 짧게 두 번 울린다.
+
+부팅 후 `SAFE`에 들어갈 때까지 PCB를 움직이지 않고 기준고도와 초기 자세를
+잡는다. 아밍은 지상국에서 LoRa `ARM`을 보내거나, 실내 기능 시험 중 비행
+보드의 USB 시리얼에서 `arm`을 입력한다. USB 시리얼 명령은 다음과 같다.
 
 ```text
 arm      SAFE -> ARMED
 disarm   ARMED -> SAFE
-sep      분리 감지 입력 1회 발생
+sep      시험용 분리 감지 입력
 ```
 
-`arm`과 `sep`은 PCB에 없는 입력을 시험하기 위한 벤치 명령이다. 모든 액추에이터
-요청은 `[BENCH BLOCKED]`로 출력되고 실제 GPIO는 LOW로 유지된다.
+1단은 정점에서 CH1 한 번으로 분리와 낙하산 사출을 수행한다. 기압 정점
+판정은 이륙 후 3.5초부터 유효한 기압 샘플 5개로 판단하고, 6.2초에
+타임아웃으로 정점 상태에 진입한다. 6.2초는 분리 후 부스터를 가정한 설계서
+기준값이다. 현재 결합 비행 구성의 실측값은 아니다.
 
-호스트 상태머신 테스트는 다음과 같이 실행한다.
+2단은 현재 무동력 경로에서 정점에 CH2로 낙하산을 사출한다. 정점 판정은 새
+기압 샘플 5개를 사용하며 이륙 후 9초 정점 타임아웃과 주 사출 명령 후 140초
+착지 타임아웃이 있다. 분리 시점과 2단 점화 경로는 팀 결정이 필요하다.
+
+호스트 상태머신 및 텔레메트리 테스트는 다음과 같이 실행한다.
 
 ```bash
-c++ -std=c++17 -Iinclude -Isrc \
-  src/core/flight_state_machine.cpp test/test_state_machine.cpp \
-  -o test_runner
-./test_runner
+pio test -e native
 ```
 
 PCB 납땜과 주변장치만 점검하는 별도 안전 진단 빌드는 다음과 같다.
@@ -120,10 +138,7 @@ pio device monitor -b 115200
 
 ## 비행 전에 반드시 해결할 항목
 
-현재 PCB와 요구사항 사이의 차이 때문에 이 코드는 비행용으로 빌드되지 않는다.
-
 - 물리 아밍 스위치 입력이 없다.
-- 분리 확인 입력이 없다.
 - 점화기 및 사출기 연속성 측정 입력이 없다.
 - 출력이 2개뿐이라 서스테이너의 점화, 주 사출, 백업 사출 3개를 분리할 수 없다.
 - 문서에서 추가 시뮬레이션이 필요하다고 한 RECOVERY 강제 정점 시각이 없다.

@@ -2,7 +2,7 @@
 
 #include "runtime_channels.h"
 
-// 지상국이 없으므로 부저가 유일한 상태 표시 수단이다.
+// 부저가 활성화된 빌드의 상태별 패턴.
 //
 //   부팅     1단은 길게 한 번, 2단은 짧게 두 번 (역할 확인용)
 //   SAFE     무음
@@ -13,6 +13,12 @@
 class BuzzerTask {
  public:
   explicit BuzzerTask(RuntimeStats& stats) : stats_(stats) {}
+
+#if defined(NURA_MUTE_FLIGHT_BUZZER) && NURA_MUTE_FLIGHT_BUZZER
+  static constexpr bool kMuted = true;
+#else
+  static constexpr bool kMuted = false;
+#endif
 
   // 태스크 시작 전에 setup() 에서 직접 호출한다.
   static void playRoleCue(VehicleRole role);

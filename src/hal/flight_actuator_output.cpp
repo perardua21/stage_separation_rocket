@@ -12,12 +12,13 @@
 
 namespace {
 #if NURA_HEATER_ACTIVE_HIGH
-constexpr int kOn = HIGH;
 constexpr int kOff = LOW;
 #else
-constexpr int kOn = LOW;
 constexpr int kOff = HIGH;
 #endif
+
+#if defined(NURA_ENABLE_HEATER_OUTPUTS) && NURA_ENABLE_HEATER_OUTPUTS
+constexpr int kOn = NURA_HEATER_ACTIVE_HIGH ? HIGH : LOW;
 
 int pinFor(ActuatorChannel channel) {
   switch (channel) {
@@ -26,6 +27,7 @@ int pinFor(ActuatorChannel channel) {
     default: return -1;
   }
 }
+#endif
 }  // namespace
 
 void FlightActuatorOutput::begin() {
@@ -48,6 +50,10 @@ void FlightActuatorOutput::allOff() {
   armed_ = false;
   active_ = ActuatorChannel::None;
 }
+
+// 실내 시험 빌드에서는 실제 구동 경로를 제외한다.
+#if defined(NURA_ENABLE_HEATER_OUTPUTS) && NURA_ENABLE_HEATER_OUTPUTS
+const char* FlightActuatorOutput::modeName() { return "*** LIVE ***"; }
 
 void FlightActuatorOutput::writeChannel(ActuatorChannel channel, bool on) {
   const int pin = pinFor(channel);
@@ -105,3 +111,14 @@ void FlightActuatorOutput::apply(const ActuatorCommand& command) {
                 static_cast<unsigned>(command.channel),
                 static_cast<unsigned long>(command.timestampMs));
 }
+#else
+const char* FlightActuatorOutput::modeName() { return "BLOCKED (INDOOR TEST)"; }
+
+void FlightActuatorOutput::apply(const ActuatorCommand& command) {
+  allOff();
+  Serial.printf("[PYRO BLOCKED] actuator=%u requested=%s at %lu ms\n",
+                static_cast<unsigned>(command.channel),
+                command.enabled ? "ON" : "OFF",
+                static_cast<unsigned long>(command.timestampMs));
+}
+#endif

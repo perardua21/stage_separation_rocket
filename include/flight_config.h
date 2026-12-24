@@ -25,33 +25,8 @@ constexpr uint32_t kLandingWindowMs = 5000;
 constexpr uint32_t kBurnoutEarliestMs = 500;
 constexpr uint32_t kBurnoutTimeoutMs = 1300;
 
-// ── 정점 판정 ────────────────────────────────────────────────
-// 기준 시각은 이륙(T0). 두 단이 붙은 채 정점까지 올라가므로 1단과 2단이
-// 같은 값을 쓴다.
-//
-// 최소 비행시간 가드. 모터 점화 순간의 압력 교란으로 조기 사출되는 것만
-// 막으면 되므로 짧게 잡는다. 길게 잡으면 스택 정점이 생각보다 이를 때
-// 그만큼 사출이 늦어진다. 실제 정점 판정은 "최고점 대비 3 m 하강 + 수직속도
-// 0 이하"라서 상승 중에는 성립하지 않는다.
-constexpr uint32_t kApogeeEarliestFromLaunchMs = 2000;
-
-// !! kApogeeTimeoutFromLaunchMs 는 확정값이 아니다 !!
-// 기존 시뮬(181 m / 5.2 s)은 분리 후 1단 단독 비행 기준이라 이번 구성과
-// 다르다. 분리하지 않는 스택 전체로 시뮬을 다시 돌려 정점 시각을 받은 뒤
-// "정점 시각 + 1.5 s"로 교체할 것.
-// 이 값은 기압계가 고장났을 때만 쓰이는 백업 경로다.
-constexpr uint32_t kApogeeTimeoutFromLaunchMs = 9000;  // TODO: 재시뮬 필요
-
-// "실제로 날아갔는가" 인터락. 모터 불발이나 CATO 로 기체가 발사대 근처에
-// 주저앉으면 고도가 금방 음수가 되어 "최고점 대비 3 m 하강"이 성립하고,
-// 지상에서 화약이 터진다. 최고 고도가 이 값을 넘긴 적이 없으면 기압 기반
-// 정점 판정을 쓰지 않는다.
-//
-// 넘기지 못한 경우에도 kApogeeTimeoutFromLaunchMs 경로로는 사출된다.
-// 즉 이 값을 올리면 "지상 폭발"은 막지만 저고도 비행에서 사출이 타임아웃까지
-// 늦어진다. 30 m 는 발사대 안전과 사출 지연 사이의 타협값이다.
-// 전에 말했던 100 m 는 2단 점화 조건이던 값이라 이 인터락에는 너무 높다
-// (스택 정점이 100 m 부근이면 정상 비행에서도 판정이 안 걸린다).
+// 정점 타임아웃과 판정 허용 시각은 각 단의 상태머신 파일에서 지정한다.
+// 최소 최고고도는 기압 기반 정점 판정에만 적용된다.
 constexpr float kMinApogeeAltitudeM = 30.0f;
 
 // ── 사출 시퀀스 ──────────────────────────────────────────────
@@ -66,15 +41,9 @@ constexpr uint32_t kHeaterGapMs = 3000;
 static_assert(kPyroPulseMs <= 2000, "G: channel ON limit is 2 s");
 static_assert(kHeaterGapMs >= 3000, "G: channel OFF limit is 3 s");
 
-// 2단은 1단의 분리 화약이 터지고 두 단이 떨어질 시간을 준 뒤 사출한다.
-constexpr uint32_t kSustainerDeployDelayMs = 500;
-
-// 1단 백업 화약을 실제로 장착했을 때만 true로 바꾼다. 화약이 없는데 true면
-// 빈 채널에 전류만 흘린다.
-constexpr bool kBoosterBackupChargeFitted = false;
-
-// ── 착지 ─────────────────────────────────────────────────────
-constexpr uint32_t kLandingTimeoutMs = 120000;
+// ── 착지·하강 로그 ──────────────────────────────────────────
+constexpr uint32_t kGroundLogMs = 10000;
+constexpr uint32_t kDescentLogPeriodMs = 50;
 
 // ── 단 분리 감지 (J7, GPIO2) ─────────────────────────────────
 // 두 보드의 J7 을 엇갈려 연결한다(1단 1번 ↔ 2단 2번, 1단 2번 ↔ 2단 1번).

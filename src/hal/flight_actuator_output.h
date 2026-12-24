@@ -3,7 +3,7 @@
 #include "flight_types.h"
 #include "hal/actuator_output.h"
 
-// 실제 열선 출력을 구동한다. 비행 빌드에서만 링크된다.
+// 비행 앱의 열선 출력. 실내 시험 설정에서도 핀을 OFF로 초기화한다.
 //
 // 하드웨어 구조 (PCB 넷리스트에서 확인)
 //   HEAT_ARM (GPIO48) -> R46 2.2k -> Q12 MMBT3904(NPN) -> R54 4.7k
@@ -20,6 +20,7 @@ class FlightActuatorOutput : public IActuatorOutput {
   void allOff() override;
   void apply(const ActuatorCommand& command) override;
   bool armed() const override { return armed_; }
+  static const char* modeName();
 
  private:
   void writeChannel(ActuatorChannel channel, bool on);

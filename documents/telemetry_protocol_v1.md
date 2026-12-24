@@ -99,8 +99,9 @@ E22 기본값이 2.4 kbps면 32 바이트 프레임 하나가 약 107 ms를 쓴�
 | 1 | HEATER_ARMED | HEAT_ARM 올라가 있음 (화약 시퀀스 진행 중) |
 | 2 | IMU_VALID | BNO085 정상 |
 | 3 | BARO_VALID | BMP388 정상 |
-| 4 | ARMED | Init/Safe 가 아님 |
+| 4 | ARMED | INIT, SAFE, FAULT 이외의 상태 |
 | 5 | STAGE_LINK_AT_BOOT | 부팅 때 J7 점퍼가 연결되어 있었음 |
+| 6 | FAST_DESCENT | DEPLOY에서 15 m/s 초과 하강이 1초 이상 지속됨 |
 
 **비트 5는 발사 전 점검용이다.** 이게 0이면 단간 점퍼를 꽂지 않은 것이고,
 그 기체는 분리 감지가 비활성 상태다. 지상국 화면에서 발사 전에 확인한다.
@@ -186,12 +187,12 @@ pio run -e ground -t upload -t monitor
 ### 출력 예
 
 ```
-S1    20854 SAFE       NONE               [----B-] alt=   -9.6m vz=  -0.0 a= 0.97g max=   0.0m tilt=  0.0 batt= 7.95V drop=0
-S2    21104 ARMED      NONE               [A--IBL] alt=    0.1m vz=   0.1 a= 1.00g max=   0.0m tilt=  0.2 batt= 7.91V drop=0
+S1    20854 SAFE       NONE               [----B--] alt=   -9.6m vz=  -0.0 a= 0.97g max=   0.0m tilt=  0.0 batt= 7.95V drop=0
+S2    21104 ARMED      NONE               [A--IBL-] alt=    0.1m vz=   0.1 a= 1.00g max=   0.0m tilt=  0.2 batt= 7.91V drop=0
 ```
 
 플래그 자리는 순서대로 `A`rmed, `H`eater armed, `S`eparated, `I`MU,
-`B`aro, stage `L`ink. `-`는 꺼진 상태다.
+`B`aro, stage `L`ink, 하강속도 경고 `V`. `-`는 꺼진 상태다.
 
 ---
 
@@ -202,7 +203,7 @@ S2    21104 ARMED      NONE               [A--IBL] alt=    0.1m vz=   0.1 a= 1.0
 | 1 | E22 공중 전송률 설정값 | 텔레메트리 주기를 정하려면 필요. 2.4 kbps면 2 Hz는 무리 |
 | 2 | 점화기 저항 (D 항목) | 미측정. 전류 확인 전에는 점화기 연결 금지 |
 | 3 | 물리 ARM 스위치 없음 (E 항목) 대응 작업 순서 | 화약 꽂은 상태에서 전원 투입 순서를 문서로 못박아야 함 |
-| 4 | 분리하지 않는 스택 전체 시뮬 | `kApogeeTimeoutFromLaunchMs` 백업 사출 시점 |
+| 4 | 분리하지 않는 스택 전체 시뮬 | `kSustainerApogeeTimeoutFromLaunchMs` 백업 사출 시점 |
 | 5 | 1단 모터 연소시간 | `kBurnoutTimeoutMs` |
 | 6 | 1단 백업 화약 장착 여부 | `kBoosterBackupChargeFitted` |
 | 7 | 2단 모터 유무 | 현재 **없음**으로 구현. 있으면 상태머신 변경 필요 |

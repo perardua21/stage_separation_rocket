@@ -24,27 +24,21 @@ bool FlightControllerApp::setup(uint32_t nowMs) {
   pinMode(BoardPins::kMain5vPresent, INPUT_PULLUP);
   pinMode(BoardPins::kStageId, INPUT_PULLUP);
 
-#if defined(NURA_BENCH_SAFE)
-  const char* outputs = "BLOCKED (bench)";
-#else
-  const char* outputs = "*** LIVE ***";
-#endif
-
   // 역할은 빌드 타임에 고정된다(vehicle_role_config.h). J7 엇갈림 배선
   // 때문에 핀으로는 단 구분이 불가능하다. 보드를 바꿔 올리는 사고를 막기
-  // 위해 배너를 크게 찍고 바로 아래에서 부저로도 알린다. 플래싱 전에
-  // PCB 에 적힌 표시와 이 두 가지를 반드시 확인한다.
+  // 위해 배너를 크게 찍고, 부저가 켜진 빌드에서는 소리로도 알린다.
   Serial.println();
   Serial.println("========================================");
   Serial.printf("  ROLE    : %s\n", NURA_ROLE_NAME);
-  Serial.printf("  OUTPUTS : %s\n", outputs);
+  Serial.printf("  OUTPUTS : %s\n", FlightActuatorOutput::modeName());
   Serial.printf("  PYRO    : %s\n",
                 kBuildRole == VehicleRole::Booster
                     ? "CH1 = separation + stage-1 chute (single charge)"
                     : "CH2 = stage-2 chute");
   Serial.println("========================================");
-  Serial.println("buzzer: 1 long = STAGE-1, 2 short = STAGE-2");
-  Serial.println("commands: arm | disarm | sep");
+  Serial.println(BuzzerTask::kMuted ? "buzzer: MUTED (INDOOR TEST)"
+                                  : "buzzer: 1 long = STAGE-1, 2 short = STAGE-2");
+  Serial.println(CommandTask::usage());
 
   BuzzerTask::playRoleCue(kBuildRole);
 

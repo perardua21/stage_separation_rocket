@@ -1,8 +1,6 @@
 #include <Arduino.h>
 #include <cmath>
 
-#include "diagnostics/mount_tilt.h"
-#include "diagnostics/tilt_log_math.h"
 #include "hal/bno085_hal.h"
 
 #if !defined(NURA_AXIS_TILT_DIAG)
@@ -10,6 +8,41 @@
 #endif
 
 namespace {
+namespace mount_tilt {
+// Stationary diagnostic only. The installed board's upward axis is sensor -Y.
+float fromUpDeg(float x, float y, float z) {
+  return std::atan2(std::hypot(x, z), -y) * 57.2957795f;
+}
+}  // namespace mount_tilt
+
+namespace tilt_log {
+struct Vec { float x, y, z; };
+struct Quat { float w, x, y, z; };
+
+float dot(Vec a, Vec b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+Vec cross(Vec a, Vec b) {
+  return {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
+}
+bool normalize(Quat& q) {
+  const float n = std::sqrt(q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z);
+  if (!std::isfinite(n) || n < 0.5f || n > 1.5f) return false;
+  q = {q.w/n, q.x/n, q.y/n, q.z/n};
+  return true;
+}
+Vec rotate(Quat q, Vec v) {
+  const Vec u{q.x, q.y, q.z};
+  const Vec c = cross(u, v);
+  const Vec d = cross(u, c);
+  return {v.x + 2*(q.w*c.x+d.x), v.y + 2*(q.w*c.y+d.y),
+          v.z + 2*(q.w*c.z+d.z)};
+}
+float mountAngle(Quat q, Vec up) {
+  const Vec mount = rotate(q, {0, -1, 0});
+  const Vec c = cross(mount, up);
+  return std::atan2(std::sqrt(dot(c,c)), dot(mount,up)) * 57.2957795f;
+}
+}  // namespace tilt_log
+
 constexpr uint32_t kPrintPeriodMs = 500;
 constexpr uint32_t kStaleMs = 250;
 constexpr float kRadToDeg = 57.2957795f;

@@ -10,7 +10,7 @@
 .DS_Store
 
 # 참고용 이전 코드
-reference_2026_nura_avionics/
+reference/
 
 # 실행 결과와 로그
 firmware.log
