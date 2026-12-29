@@ -5,21 +5,39 @@
 #include "board_pins.h"
 
 namespace {
-// IMU 메시지가 이 시간 이상 끊기면 기압계가 상태머신을 구동한다.
-// ImuTask 는 imu_.read() 가 실패하면 메시지를 아예 보내지 않는다. 즉 BNO085
-// 가 비행 중 멈추면 상태머신이 같이 멈춰 정점 판정도, 사출도 일어나지 않는다.
-// 기압계만 살아 있어도 정점 판정과 타임아웃은 돌아가야 한다.
 constexpr uint32_t kImuStaleMs = 200;
-constexpr bool isForwardImuStale(uint32_t barometerMs, uint32_t imuMs) {
-  const uint32_t ageMs = barometerMs - imuMs;
+constexpr uint32_t kBarometerStaleMs = 250;
+constexpr uint32_t kBoosterImuSilenceMs = 30;
+constexpr uint32_t kBoosterPollMs = 5;
+
+constexpr bool isForwardStale(uint32_t now, uint32_t previous, uint32_t limitMs) {
+  const uint32_t ageMs = now - previous;
   // A small backward step appears in the upper half of the millis() range.
-  return ageMs > kImuStaleMs && ageMs < 0x80000000u;
+  return ageMs > limitMs && ageMs < 0x80000000u;
 }
 
-static_assert(!isForwardImuStale(1884u, 1885u));
-static_assert(!isForwardImuStale(1200u, 1000u));
-static_assert(isForwardImuStale(1201u, 1000u));
-static_assert(isForwardImuStale(200u, 0xffffffffu));  // 201 ms across rollover
+static_assert(!isForwardStale(1884u, 1885u, kImuStaleMs));
+static_assert(!isForwardStale(1200u, 1000u, kImuStaleMs));
+static_assert(isForwardStale(1201u, 1000u, kImuStaleMs));
+static_assert(isForwardStale(200u, 0xffffffffu, kImuStaleMs));
+
+bool isBoosterInFlight(FlightState state) {
+  return state == FlightState::Launch || state == FlightState::Coast ||
+         state == FlightState::Apogee || state == FlightState::Deploy;
+}
+
+void logSensorFault(const FlightSnapshot& snapshot, bool invalid, bool& wasInvalid,
+                    ReasonCode reason, QueueHandle_t logQueue, RuntimeStats& stats) {
+  if (invalid && !wasInvalid) {
+    Serial.printf("[SENSOR FAULT] B %s %s at %lu ms\n",
+                  flightStateName(snapshot.state), reasonCodeName(reason),
+                  static_cast<unsigned long>(snapshot.timestampMs));
+    FlightSnapshot event = snapshot;
+    event.reason = reason;
+    if (xQueueSend(logQueue, &event, 0) != pdTRUE) ++stats.droppedLogFrames;
+  }
+  wasInvalid = invalid;
+}
 }  // namespace
 
 bool FsmTask::start(BaseType_t core) {
@@ -35,11 +53,19 @@ void FsmTask::run() {
   uint32_t lastBarometerMs = 0;
   uint32_t lastImuMs = 0;
   bool imuLossReported = false;
+  bool boosterImuWasInvalid = false;
+  bool boosterBarometerWasInvalid = false;
+  const bool isBooster = machine_.snapshot().role == VehicleRole::Booster;
 
   for (;;) {
-    const bool initializing =
-        stats_.currentState == static_cast<uint8_t>(FlightState::Init);
-    const TickType_t wait = initializing ? pdMS_TO_TICKS(100) : portMAX_DELAY;
+    const auto state = static_cast<FlightState>(stats_.currentState);
+    const bool initializing = state == FlightState::Init;
+    const bool boosterInFlight = isBooster && isBoosterInFlight(state);
+    const bool watchBoosterSensors = isBooster &&
+        (state == FlightState::Armed || boosterInFlight);
+    const uint32_t lastStepMs = sample.timestampMs;
+    const TickType_t wait = watchBoosterSensors ? pdMS_TO_TICKS(kBoosterPollMs)
+        : initializing ? pdMS_TO_TICKS(100) : portMAX_DELAY;
     const bool received = xQueueReceive(channels_.sensor, &message, wait) == pdTRUE;
     if (initializing) {
       using Startup = RuntimeStats::Startup;
@@ -53,44 +79,36 @@ void FsmTask::run() {
           barometer == Startup::Failed || sd == Startup::Failed;
     }
     const bool reportingStartupFailure = initializing && sample.initializationFailed;
-    if (!reportingStartupFailure && !received) {
-      continue;
-    }
-
+    bool evaluate = reportingStartupFailure;
     if (reportingStartupFailure) {
       sample.timestampMs = millis();
-    } else if (message.source == SensorSource::Power) {
+    } else if (received && message.source == SensorSource::Power) {
       if (message.valid) sample.batteryV = message.batteryV;
-      continue;
-    } else if (message.source == SensorSource::StageLink) {
+    } else if (received && message.source == SensorSource::StageLink) {
       // 단방향 래치. 한 번 true 가 되면 내려가지 않는다.
       if (message.separationDetected) sample.separationDetected = true;
-      continue;
-    } else if (message.source == SensorSource::Barometer) {
+    } else if (received && message.source == SensorSource::Barometer) {
       sample.altitudeM = message.altitudeM;
       sample.verticalVelocityMps = message.verticalVelocityMps;
       sample.barometerValid = message.valid;
       sample.barometerTimestampMs = message.timestampMs;
       lastBarometerMs = message.timestampMs;
 
-      // IMU 가 한 번도 안 왔으면 아직 부팅 중이다. 그대로 기다린다.
-      if (lastImuMs == 0) continue;
-      // IMU 가 살아 있으면 상태머신은 IMU 주기로만 돈다.
-      if (!isForwardImuStale(message.timestampMs, lastImuMs)) continue;
-
-      // IMU가 끊기면 기울기를 무효로 표시하고 imuValid를 내려 가속도 기반
-      // 판정(이륙·연소종료)을 막는다. 고도 기반 정점 판정과 타임아웃은 계속 동작한다.
-      if (!imuLossReported) {
-        imuLossReported = true;
-        Serial.printf("[FSM] IMU stale: baro=%lu ms, last_imu=%lu ms, diff=%lu ms\n",
-                      static_cast<unsigned long>(message.timestampMs),
-                      static_cast<unsigned long>(lastImuMs),
-                      static_cast<unsigned long>(message.timestampMs - lastImuMs));
+      // IMU가 중단되면 기압계 샘플로 고도 기반 전이와 타임아웃을 평가한다.
+      if (lastImuMs != 0 && isForwardStale(message.timestampMs, lastImuMs, kImuStaleMs)) {
+        if (!boosterInFlight && !imuLossReported) {
+          imuLossReported = true;
+          Serial.printf("[FSM] IMU stale: baro=%lu ms, last_imu=%lu ms, diff=%lu ms\n",
+                        static_cast<unsigned long>(message.timestampMs),
+                        static_cast<unsigned long>(lastImuMs),
+                        static_cast<unsigned long>(message.timestampMs - lastImuMs));
+        }
+        sample.timestampMs = message.timestampMs;
+        sample.imuValid = false;
+        sample.tiltDeg = kTiltUnavailableDeg;
+        evaluate = true;
       }
-      sample.timestampMs = message.timestampMs;
-      sample.imuValid = false;
-      sample.tiltDeg = kTiltUnavailableDeg;
-    } else {
+    } else if (received) {
       lastImuMs = message.timestampMs;
       imuLossReported = false;
       sample.timestampMs = message.timestampMs;
@@ -98,12 +116,37 @@ void FsmTask::run() {
       sample.tiltDeg = message.tiltDeg;
       sample.integratedVelocityMps = message.integratedVelocityMps;
       sample.imuValid = message.valid;
+      if (isBooster) {
+        sample.barometerValid = sample.barometerValid &&
+            !isForwardStale(message.timestampMs, lastBarometerMs, kBarometerStaleMs);
+      } else {
+        sample.barometerValid = sample.barometerValid &&
+            message.timestampMs - lastBarometerMs <= kBarometerStaleMs;
+      }
+      evaluate = true;
+    }
+
+    if (!evaluate) {
+      const uint32_t now = millis();
+      const uint32_t imuLimitMs = boosterInFlight ? kBoosterImuSilenceMs : kImuStaleMs;
+      // 센서 큐가 조용하거나 다른 입력만 올 때도 1단 타이머를 평가한다.
+      if (!watchBoosterSensors || !isForwardStale(now, lastImuMs, imuLimitMs) ||
+          !isForwardStale(now, lastStepMs, kBoosterPollMs - 1)) {
+        continue;
+      }
+      sample.timestampMs = now;
+      sample.imuValid = false;
+      sample.tiltDeg = kTiltUnavailableDeg;
       sample.barometerValid = sample.barometerValid &&
-                              (message.timestampMs - lastBarometerMs <= 250U);
+          !isForwardStale(now, lastBarometerMs, kBarometerStaleMs);
+    }
+    if (isBooster && sample.timestampMs - lastStepMs >= 0x80000000u) {
+      // 타이머 갱신 뒤 지연된 센서 메시지가 들어와도 FSM 시각은 역행하지 않는다.
+      sample.timestampMs = lastStepMs;
     }
 
     // Commands are events. Consume all queued commands, retaining the newest
-    // one for this sensor-driven state-machine update.
+    // one for this state-machine update.
     ControlCommand pending = ControlCommand::None;
     ControlCommand command;
     while (xQueueReceive(channels_.command, &command, 0) == pdTRUE) {
@@ -116,7 +159,15 @@ void FsmTask::run() {
     stats_.currentState = static_cast<uint8_t>(update.snapshot.state);
     // 화약이 터지는 구간에서는 배터리 레일을 100 Hz 로 받는다. 전압이
     // 얼마나 내려앉는지가 재설계 판단 근거가 된다.
-    stats_.fastPowerSampling = update.snapshot.state == FlightState::Apogee;
+    stats_.fastPowerSampling =
+        update.snapshot.heaterArmed || update.snapshot.state == FlightState::Apogee;
+
+    if (boosterInFlight || (isBooster && update.snapshot.state == FlightState::Launch)) {
+      logSensorFault(update.snapshot, !sample.imuValid, boosterImuWasInvalid,
+                     ReasonCode::ImuInvalid, channels_.log, stats_);
+      logSensorFault(update.snapshot, !sample.barometerValid, boosterBarometerWasInvalid,
+                     ReasonCode::BarometerInvalid, channels_.log, stats_);
+    }
 
     if (update.stateChanged) {
       // ARM 에 들어간 순간 기압 영점을 다시 잡는다. 전원 투입 직후 10 초
@@ -124,10 +175,11 @@ void FsmTask::run() {
       if (update.snapshot.state == FlightState::Armed) {
         stats_.rezeroBarometer = true;
       }
-      // 재영점 수집 중에 발사되면 상승 중 기압이 영점에 섞인다. 이륙이
-      // 잡히는 순간 수집을 취소시켜 직전 영점을 그대로 쓰게 한다.
+      // 발사하거나 1단이 SAFE로 돌아가면 진행 중인 재영점을 취소한다.
       if (update.snapshot.state == FlightState::Launch ||
-          update.snapshot.state == FlightState::Ride) {
+          update.snapshot.state == FlightState::Ride ||
+          (isBooster && state == FlightState::Armed &&
+           update.snapshot.state == FlightState::Safe)) {
         stats_.abortRezeroBarometer = true;
       }
       Serial.printf("[FSM] %s -> %s (%s) at %lu ms\n",

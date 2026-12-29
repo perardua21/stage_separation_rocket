@@ -53,6 +53,8 @@ enum class ReasonCode : uint8_t {
   ApogeeTimeout,
   Landed,
   LandingTimeout,
+  ImuInvalid,
+  BarometerInvalid,
 };
 
 enum class ControlCommand : uint8_t {

@@ -90,7 +90,10 @@ void FlightLogTask::run() {
       lastWrittenState = frame.state;
       lastWriteMs = frame.timestampMs;
       // 화약이 터지는 구간에서는 전원이 끊길 수 있으므로 매 줄 flush 한다.
-      if (frame.state == FlightState::Apogee || ++rowsSinceFlush >= 20) {
+      if (frame.heaterArmed || frame.state == FlightState::Apogee ||
+          frame.reason == ReasonCode::ImuInvalid ||
+          frame.reason == ReasonCode::BarometerInvalid ||
+          ++rowsSinceFlush >= 20) {
         file.flush();
         rowsSinceFlush = 0;
       }

@@ -92,8 +92,9 @@ void expectFired(const Recorder& r, ActuatorChannel primary) {
   assert(r.log[1].channel == primary && r.log[1].enabled);
   assert(r.log[2].channel == primary && !r.log[2].enabled);
   assert(r.log[3].channel == ActuatorChannel::CommonArm && !r.log[3].enabled);
-  // 펄스 폭이 설정값 이상 유지되었는지 확인한다.
-  assert(r.log[2].ms - r.log[1].ms >= FlightConfig::kPyroPulseMs);
+  assert(r.log[1].ms - r.log[0].ms == FlightConfig::kHeaterArmSettleMs);
+  assert(r.log[2].ms - r.log[1].ms == FlightConfig::kPyroPulseMs);
+  assert(r.log[3].ms - r.log[2].ms == 2 * kDtMs);
   assert(!r.armed());
 }
 
@@ -287,9 +288,8 @@ void testSustainerSeparationFallback() {
   assert(rig.machine.snapshot().reason == ReasonCode::SeparationDetected);
 }
 
-// 모터 불발로 기체가 거의 올라가지 못한 경우. 고도가 음수로 내려가도
-// 기압 기반 정점 판정으로 지상에서 화약이 터져서는 안 된다.
-void testNoGroundLevelFiring() {
+// 낮은 고도에서 하강해도 기압 기반 정점 상태로 조기 전이하지 않는다.
+void testApogeeAltitudeGate() {
   Rig rig(VehicleRole::Booster);
   rig.tick();
   rig.tick(ControlCommand::Arm);
@@ -314,12 +314,10 @@ void testNoGroundLevelFiring() {
     rig.sample.altitudeM = altitude;
     rig.tick();
   }
-  // 최소 고도 가드에 걸려 기압 판정으로는 사출되지 않는다.
-  assert(rig.state() == FlightState::Coast && "지상에서 화약 발사");
-  assert(rig.recorder.log.empty());
+  assert(rig.state() == FlightState::Coast);
+  expectFired(rig.recorder, ActuatorChannel::Heater1);
 
-  // 타임아웃 경로로는 사출된다. 지상에 떨어진 기체의 낙하산을 뒤늦게라도
-  // 터뜨리는 쪽이, 하강 중인 기체를 방치하는 쪽보다 낫다.
+  // 정점 타임아웃은 이미 완료된 출력을 반복하지 않는다.
   rig.run(kBoosterApogeeTimeoutMs);
   rig.finishBoosterApogee();
   expectFired(rig.recorder, ActuatorChannel::Heater1);
@@ -344,6 +342,56 @@ void testDisarm() {
   assert(rig.state() == FlightState::Armed);
   rig.tick(ControlCommand::Disarm);
   assert(rig.state() == FlightState::Safe);
+}
+
+void testBoosterDisarmsOnSensorFailure(bool imuFails) {
+  Rig rig(VehicleRole::Booster);
+  assert(rig.tick() == FlightState::Safe);
+  assert(rig.tick(ControlCommand::Arm) == FlightState::Armed);
+  rig.sample.accelerationG = 8.0f;
+  for (int i = 0; i < FlightConfig::kLaunchSamples - 1; ++i) rig.tick();
+
+  rig.sample.imuValid = !imuFails;
+  rig.sample.barometerValid = imuFails;
+  assert(rig.tick() == FlightState::Safe);
+  assert(rig.machine.snapshot().reason ==
+         (imuFails ? ReasonCode::ImuInvalid : ReasonCode::BarometerInvalid));
+  assert(rig.recorder.log.empty());
+  assert(rig.tick(ControlCommand::Arm) == FlightState::Safe);
+
+  rig.sample.imuValid = true;
+  rig.sample.barometerValid = true;
+  assert(rig.tick() == FlightState::Safe);
+  assert(rig.tick(ControlCommand::Arm) == FlightState::Armed);
+}
+
+void testBoosterRecoveryTimeoutsWithoutSensors() {
+  Rig rig(VehicleRole::Booster);
+  rig.tick();
+  rig.tick(ControlCommand::Arm);
+  rig.sample.accelerationG = 8.0f;
+  rig.run(FlightConfig::kLaunchSamples * kDtMs);
+  assert(rig.state() == FlightState::Launch);
+  const uint32_t launchMs = rig.nowMs;
+
+  rig.sample.imuValid = false;
+  rig.sample.barometerValid = false;
+  rig.run(FlightConfig::kBurnoutTimeoutMs);
+  assert(rig.state() == FlightState::Coast);
+  assert(rig.machine.snapshot().reason == ReasonCode::BurnoutTimeout);
+  rig.run(3500);
+  assert(rig.recorder.log.size() == 2);
+  assert(rig.recorder.log[1].channel == ActuatorChannel::Heater1);
+
+  rig.run(launchMs + kBoosterApogeeTimeoutMs - rig.nowMs);
+  assert(rig.state() == FlightState::Apogee);
+  assert(rig.machine.snapshot().reason == ReasonCode::ApogeeTimeout);
+  rig.finishBoosterApogee();
+  assert(rig.state() == FlightState::Deploy);
+  expectFired(rig.recorder, ActuatorChannel::Heater1);
+  rig.run(rig.recorder.log[1].ms + 40000 - rig.nowMs);
+  assert(rig.state() == FlightState::Ground);
+  assert(rig.machine.snapshot().reason == ReasonCode::LandingTimeout);
 }
 
 void testInitWaitsForPeripheralsAndReportsFailure(VehicleRole role) {
@@ -378,6 +426,49 @@ void testFastDescentWarning(VehicleRole role) {
   assert(!rig.machine.snapshot().fastDescent);
 }
 
+void testCoastDeploymentTiming(VehicleRole role, bool detectBurnout) {
+  Rig rig(role);
+  rig.tick();
+  rig.tick(ControlCommand::Arm);
+  rig.sample.accelerationG = 8.0f;
+  rig.run(50);
+  if (detectBurnout) rig.sample.accelerationG = 1.0f;
+  while (rig.state() != FlightState::Coast && rig.nowMs < 1500) rig.tick();
+  assert(rig.state() == FlightState::Coast);
+  assert(rig.machine.snapshot().reason == (detectBurnout
+      ? ReasonCode::BurnoutDetected : ReasonCode::BurnoutTimeout));
+  const unsigned expected = role == VehicleRole::Booster ? 1 : 0;
+  const uint32_t coastMs = rig.nowMs;
+  const uint32_t requestMs = coastMs + (detectBurnout ? 1000 : 3500);
+  rig.run(requestMs - coastMs - FlightConfig::kHeaterArmSettleMs - kDtMs);
+  assert(rig.recorder.log.empty());
+  rig.run(FlightConfig::kHeaterArmSettleMs);
+  assert(rig.recorder.log.size() == expected);  // COMMON_ARM만 허용
+  rig.tick();
+  rig.run(100);
+  assert(rig.state() == FlightState::Coast);
+  if (expected == 0) {
+    assert(rig.recorder.log.empty());
+    return;
+  }
+  assert(rig.recorder.log.size() == 2);
+  const Fired& primaryOn = rig.recorder.log[1];
+  assert(primaryOn.channel == ActuatorChannel::Heater1 && primaryOn.enabled);
+  assert(primaryOn.ms == requestMs);
+  assert(primaryOn.ms - coastMs <= 4000);
+
+  rig.sample.altitudeM = 100.0f;
+  rig.tick();
+  rig.sample.altitudeM = 90.0f;
+  rig.sample.verticalVelocityMps = -5.0f;
+  while (rig.state() == FlightState::Coast && rig.nowMs < requestMs + 3000) rig.tick();
+  assert(rig.state() == FlightState::Apogee);
+  if (!detectBurnout) assert(rig.recorder.armed());  // 정점까지 시퀀스가 이어진다.
+  rig.finishBoosterApogee();
+  assert(rig.state() == FlightState::Deploy);
+  expectFired(rig.recorder, ActuatorChannel::Heater1);
+}
+
 }  // namespace
 
 int main() {
@@ -385,15 +476,20 @@ int main() {
   for (auto role : {VehicleRole::Booster, VehicleRole::Sustainer}) {
     testInitWaitsForPeripheralsAndReportsFailure(role);
     testFastDescentWarning(role);
+    testCoastDeploymentTiming(role, true);
+    testCoastDeploymentTiming(role, false);
   }
   testDisarm();
+  testBoosterDisarmsOnSensorFailure(true);
+  testBoosterDisarmsOnSensorFailure(false);
+  testBoosterRecoveryTimeoutsWithoutSensors();
   testBoosterSingleCharge();
   testSustainerChute();
   testApogeeTimeoutFiresWithoutBarometer();
   testSustainerSeparationFallback();
   testNoFalseLandingWithoutBarometer();
   testApogeeWithDeadImuMidFlight();
-  testNoGroundLevelFiring();
+  testApogeeAltitudeGate();
   std::printf("state-machine tests passed\n");
   return 0;
 }

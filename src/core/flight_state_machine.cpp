@@ -58,9 +58,17 @@ void FlightStateMachine::transition(StateMachineUpdate& update,
   if (next == FlightState::Launch || next == FlightState::Ride) {
     launchMs_ = nowMs;
   }
+  if (next == FlightState::Coast && role_ == VehicleRole::Booster) {
+    coastMs_ = nowMs;
+    coastReason_ = reason;
+    advanceDeployStep(DeployStep::BeforeArm, nowMs);
+  }
   if (next == FlightState::Apogee) {
     apogeeMs_ = nowMs;
-    advanceDeployStep(DeployStep::BeforeArm, nowMs);
+    // 1단은 COAST에서 시작한 시퀀스를 이어 간다.
+    if (role_ == VehicleRole::Sustainer) {
+      advanceDeployStep(DeployStep::BeforeArm, nowMs);
+    }
   }
   if (next == FlightState::Deploy) {
     landingWindowStartMs_ = nowMs;
@@ -119,7 +127,6 @@ void FlightStateMachine::advanceDeployStep(DeployStep step, uint32_t nowMs) {
 void FlightStateMachine::runDeploySequence(StateMachineUpdate& update,
                                            uint32_t now,
                                            ActuatorChannel primary,
-                                           ActuatorChannel backup,
                                            uint32_t delayBeforeArmMs) {
   const uint32_t sinceStep = now - deployStepMs_;
   switch (deployStep_) {
@@ -139,27 +146,12 @@ void FlightStateMachine::runDeploySequence(StateMachineUpdate& update,
 
     case DeployStep::PrimaryOn:
       if (sinceStep < FlightConfig::kPyroPulseMs) return;
-      advanceDeployStep(DeployStep::BackupGap, now);
+      advanceDeployStep(DeployStep::PrimaryOff, now);
       commandActuator(update, primary, false, now);
       return;
 
-    case DeployStep::BackupGap:
-      if (backup == ActuatorChannel::None) {
-        advanceDeployStep(DeployStep::Disarm, now);
-        return;
-      }
-      if (sinceStep < FlightConfig::kHeaterGapMs) return;
-      advanceDeployStep(DeployStep::BackupOn, now);
-      commandActuator(update, backup, true, now);
-      return;
-
-    case DeployStep::BackupOn:
-      if (sinceStep < FlightConfig::kPyroPulseMs) return;
-      advanceDeployStep(DeployStep::BackupOff, now);
-      commandActuator(update, backup, false, now);
-      return;
-
-    case DeployStep::BackupOff:
+    case DeployStep::PrimaryOff:
+      // 주 채널 OFF와 공통 전원 OFF 사이의 한 번의 갱신 간격을 유지한다.
       advanceDeployStep(DeployStep::Disarm, now);
       return;
 

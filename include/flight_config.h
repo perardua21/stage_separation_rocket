@@ -3,8 +3,7 @@
 #include <stdint.h>
 
 // 1단 화약 한 발이 단 분리와 1단 낙하산 사출을 동시에 수행하는 구성.
-// 2단 모터는 없으며, 2단은 분리 후 관성 비행하다 자기 기압계로 정점을 잡아
-// 낙하산만 사출한다.
+// 현 2단 로직은 자체 점화 경로가 확정되기 전까지 낙하산 회수만 담당한다.
 namespace FlightConfig {
 
 // ── 공통 판정 ────────────────────────────────────────────────
@@ -20,8 +19,8 @@ constexpr uint32_t kLandingWindowMs = 5000;
 
 // ── 연소 구간 ────────────────────────────────────────────────
 // TODO: 1단 모터 데이터시트로 확정. 연소시간 + 0.3 s.
-// 너무 짧게 잡혀 Coast로 일찍 들어가도 정점 판정에 별도 최소 시간
-// 가드가 있어 조기 사출로는 이어지지 않는다.
+// 1단의 연소 종료 감지와 타임아웃은 모두 COAST 진입 시각을 기준으로
+// 이후 분리·사출 타이머를 시작한다.
 constexpr uint32_t kBurnoutEarliestMs = 500;
 constexpr uint32_t kBurnoutTimeoutMs = 1300;
 
@@ -33,13 +32,10 @@ constexpr float kMinApogeeAltitudeM = 30.0f;
 // HEAT_ARM(공통 전원)을 올리고 안정될 때까지 기다린 뒤 채널을 켠다.
 // 두 채널은 절대 동시에 켜지 않는다(15 A 퓨즈).
 //
-// 전자팀 G 항목: 설계 한도는 채널당 12 A, 2 초 ON / 3 초 OFF.
-// 따라서 펄스는 2000 ms 를 넘기지 않고, 채널 간 간격은 3000 ms 이상.
+// 전자팀 G 항목: 설계 한도는 채널당 12 A, 최대 2초 ON.
 constexpr uint32_t kHeaterArmSettleMs = 100;
 constexpr uint32_t kPyroPulseMs = 1000;
-constexpr uint32_t kHeaterGapMs = 3000;
 static_assert(kPyroPulseMs <= 2000, "G: channel ON limit is 2 s");
-static_assert(kHeaterGapMs >= 3000, "G: channel OFF limit is 3 s");
 
 // ── 착지·하강 로그 ──────────────────────────────────────────
 constexpr uint32_t kGroundLogMs = 10000;

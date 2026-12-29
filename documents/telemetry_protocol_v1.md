@@ -205,7 +205,7 @@ S2    21104 ARMED      NONE               [A--IBL-] alt=    0.1m vz=   0.1 a= 1.
 | 3 | 물리 ARM 스위치 없음 (E 항목) 대응 작업 순서 | 화약 꽂은 상태에서 전원 투입 순서를 문서로 못박아야 함 |
 | 4 | 분리하지 않는 스택 전체 시뮬 | `kSustainerApogeeTimeoutFromLaunchMs` 백업 사출 시점 |
 | 5 | 1단 모터 연소시간 | `kBurnoutTimeoutMs` |
-| 6 | 1단 백업 화약 장착 여부 | `kBoosterBackupChargeFitted` |
+| 6 | 1단 백업 화약 장착 여부 | 현재 사출 시퀀스는 주 채널 한 개를 사용 |
 | 7 | 2단 모터 유무 | 현재 **없음**으로 구현. 있으면 상태머신 변경 필요 |
 
 ---

@@ -10,8 +10,8 @@
 //   1단: Init -> Safe -> Armed -> Launch -> Coast -> Apogee -> Deploy -> Ground
 //   2단: Init -> Safe -> Armed -> Ride   -> Coast -> Apogee -> Deploy -> Ground
 //
-// 두 단이 붙은 채 정점까지 올라가므로 정점 판정 기준 시각은 양쪽 모두 이륙
-// 시각(T0)이다.
+// 1단은 연소 종료 후 분리·사출을 진행하며 이후 정점을 별도로 판정한다.
+// 2단은 자체 점화 경로가 확정되기 전까지 무동력 경로를 사용한다.
 class FlightStateMachine {
  public:
   explicit FlightStateMachine(VehicleRole role);
@@ -25,6 +25,7 @@ class FlightStateMachine {
                    ControlCommand command);
   void stepSustainer(StateMachineUpdate& update, const SensorSample& sample,
                      ControlCommand command);
+  void runBoosterDeploySequence(StateMachineUpdate& update, uint32_t now);
   static bool elapsed(uint32_t now, uint32_t start, uint32_t duration);
   static bool confirmed(bool condition, uint8_t& count, uint8_t required);
   void transition(StateMachineUpdate& update, FlightState next,
@@ -39,15 +40,12 @@ class FlightStateMachine {
     BeforeArm,
     ArmSettling,
     PrimaryOn,
-    BackupGap,
-    BackupOn,
-    BackupOff,
+    PrimaryOff,
     Disarm,
     Complete,
   };
   void runDeploySequence(StateMachineUpdate& update, uint32_t now,
-                         ActuatorChannel primary, ActuatorChannel backup,
-                         uint32_t delayBeforeArmMs);
+                         ActuatorChannel primary, uint32_t delayBeforeArmMs);
   void advanceDeployStep(DeployStep step, uint32_t nowMs);
 
   VehicleRole role_;
@@ -55,6 +53,8 @@ class FlightStateMachine {
   ReasonCode reason_ = ReasonCode::None;
   SensorSample lastSample_{};
   uint32_t launchMs_ = 0;
+  uint32_t coastMs_ = 0;
+  ReasonCode coastReason_ = ReasonCode::None;
   uint32_t apogeeMs_ = 0;
   uint32_t primaryDeployMs_ = 0;
   float maxAltitudeM_ = 0.0f;
@@ -67,7 +67,7 @@ class FlightStateMachine {
   bool separationSeen_ = false;
   bool heaterArmed_ = false;
 
-  // 사출 시퀀스 진행 단계. transition(Apogee) 에서 0 으로 초기화된다.
+  // 사출 시퀀스 진행 단계와 마지막 단계 전이 시각.
   DeployStep deployStep_ = DeployStep::BeforeArm;
   uint32_t deployStepMs_ = 0;
 

@@ -42,6 +42,8 @@ const char* reasonCodeName(ReasonCode reason) {
     case ReasonCode::ApogeeTimeout: return "APOGEE_TIMEOUT";
     case ReasonCode::Landed: return "LANDED";
     case ReasonCode::LandingTimeout: return "LANDING_TIMEOUT";
+    case ReasonCode::ImuInvalid: return "IMU_INVALID";
+    case ReasonCode::BarometerInvalid: return "BAROMETER_INVALID";
   }
   return "UNKNOWN";
 }

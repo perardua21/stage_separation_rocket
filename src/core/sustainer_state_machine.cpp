@@ -84,8 +84,7 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
 
     case FlightState::Apogee:
       if (deployStep_ != DeployStep::Complete) {
-        runDeploySequence(update, now, ActuatorChannel::Heater2,
-                          ActuatorChannel::None, kSustainerDeployDelayMs);
+        runDeploySequence(update, now, ActuatorChannel::Heater2, kSustainerDeployDelayMs);
       } else if (elapsed(now, apogeeMs_, kSustainerApogeeDurationMs)) {
         transition(update, FlightState::Deploy, reason_, now);
       }
