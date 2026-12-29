@@ -22,6 +22,19 @@ void writeCsvRow(Print& out, const FlightSnapshot& frame) {
              frame.separationSeen ? 1u : 0u, frame.heaterArmed ? 1u : 0u);
 }
 
+void writeSeparationDiagnosticRow(Print& out, const FlightSnapshot& frame) {
+  const auto& diagnostic = frame.separationDiagnostic;
+  out.printf("%lu,%lu,%lu,%.3f,%.3f,%.3f,%u,%u,%u,%u,%u,%u\n",
+             static_cast<unsigned long>(frame.timestampMs),
+             static_cast<unsigned long>(diagnostic.separationMs),
+             static_cast<unsigned long>(frame.timestampMs - diagnostic.separationMs),
+             diagnostic.preSeparationAltitudeM, frame.sensor.tiltDeg,
+             frame.sensor.integratedVelocityMps, diagnostic.altitudeValid ? 1u : 0u,
+             diagnostic.afterMinDelay ? 1u : 0u, diagnostic.withinWindow ? 1u : 0u,
+             diagnostic.tiltOk ? 1u : 0u, diagnostic.velocityOk ? 1u : 0u,
+             diagnostic.altitudeOk ? 1u : 0u);
+}
+
 bool FlightLogTask::start(BaseType_t core) {
   return xTaskCreatePinnedToCore(entry, "flight_log", 6144, this, 2, nullptr,
                                  core) == pdPASS;
@@ -86,6 +99,20 @@ void FlightLogTask::run() {
       continue;
     }
     if (file) {
+      if (frame.separationDiagnosticValid) {
+        File separationLog = SD.open("/s2_separation.csv", FILE_APPEND);
+        if (separationLog) {
+          if (separationLog.size() == 0) {
+            separationLog.println("ms,sep_ms,since_sep_ms,pre_sep_alt_m,tilt_deg,"
+                                  "integrated_vel_mps,alt_valid,min_delay_ok,window_ok,"
+                                  "tilt_ok,velocity_ok,altitude_ok");
+          }
+          writeSeparationDiagnosticRow(separationLog, frame);
+          separationLog.close();
+        } else {
+          Serial.println("[SD] /s2_separation.csv open FAILED");
+        }
+      }
       writeCsvRow(file, frame);
       lastWrittenState = frame.state;
       lastWriteMs = frame.timestampMs;

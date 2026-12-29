@@ -20,3 +20,4 @@ class FlightLogTask {
 };
 
 void writeCsvRow(Print& out, const FlightSnapshot& frame);
+void writeSeparationDiagnosticRow(Print& out, const FlightSnapshot& frame);

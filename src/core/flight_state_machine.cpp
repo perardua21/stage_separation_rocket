@@ -21,6 +21,10 @@ StateMachineUpdate FlightStateMachine::step(const SensorSample& sample,
                                             ControlCommand command) {
   lastSample_ = sample;
   StateMachineUpdate update;
+  const bool barometerLocked = state_ == FlightState::Separated ||
+      (sustainerBarometerResumeMs_ &&
+       sample.barometerTimestampMs - *sustainerBarometerResumeMs_ >= 0x80000000u);
+  if (barometerLocked) lastSample_.barometerValid = false;
 
   // 분리는 한 번 감지하면 연결 상태와 관계없이 유지한다.
   if (sample.separationDetected ||
@@ -34,10 +38,20 @@ StateMachineUpdate FlightStateMachine::step(const SensorSample& sample,
   } else if (role_ == VehicleRole::Booster) {
     stepBooster(update, sample, command);
   } else {
-    stepSustainer(update, sample, command);
+    stepSustainer(update, lastSample_, command);
+  }
+
+  if (barometerLocked || state_ == FlightState::Separated) {
+    // Report the frozen altitude separately from the validity of a live sample.
+    const bool altitudeValid = sustainerSeparation_->altitudeValid;
+    lastSample_.altitudeM = sustainerSeparation_->preSeparationAltitudeM;
+    lastSample_.verticalVelocityMps = 0.0f;
+    lastSample_.barometerTimestampMs = altitudeValid ? sustainerRideAltitude_->timestampMs : 0;
+    lastSample_.barometerValid = false;
   }
 
   update.snapshot = snapshot();
+  update.snapshot.separationDiagnosticValid = update.reportSeparationDiagnostic;
   return update;
 }
 
@@ -45,6 +59,8 @@ void FlightStateMachine::transition(StateMachineUpdate& update,
                                     FlightState next, ReasonCode reason,
                                     uint32_t nowMs) {
   if (state_ == next) return;
+  // A sample stamped on the exit tick may have been acquired before the transition.
+  if (state_ == FlightState::Separated) sustainerBarometerResumeMs_ = nowMs + 1;
   state_ = next;
   reason_ = reason;
   launchCount_ = 0;
@@ -177,5 +193,7 @@ FlightSnapshot FlightStateMachine::snapshot() const {
   result.separationSeen = separationSeen_;
   result.heaterArmed = heaterArmed_;
   result.fastDescent = fastDescent_;
+  result.sustainerIgnitionMs = sustainerIgnitionMs_;
+  if (sustainerSeparation_) result.separationDiagnostic = *sustainerSeparation_;
   return result;
 }

@@ -49,6 +49,7 @@ constexpr uint32_t kBoosterApogeeEarliestMs = 3500;
 constexpr uint32_t kBoosterApogeeTimeoutMs = 6200;
 constexpr uint32_t kBoosterApogeeDurationMs = 2000;
 constexpr uint32_t kSustainerApogeeEarliestMs = 2000;
+constexpr uint32_t kSustainerApogeeTimeoutMs = 9000;
 constexpr uint32_t kSustainerDeployDelayMs = 500;
 constexpr uint32_t kSustainerApogeeDurationMs = 2000;
 
@@ -57,6 +58,9 @@ struct Rig {
   Recorder recorder;
   SensorSample sample{};
   uint32_t nowMs = 0;
+  bool imuFresh = true;
+  bool barometerFresh = true;
+  bool separationDiagnosticReported = false;
 
   explicit Rig(VehicleRole role) : machine(role) {
     sample.imuValid = true;
@@ -67,8 +71,10 @@ struct Rig {
   FlightState tick(ControlCommand command = ControlCommand::None) {
     nowMs += kDtMs;
     sample.timestampMs = nowMs;
-    if (nowMs % 50 == 0) sample.barometerTimestampMs = nowMs;
+    if (imuFresh) sample.imuTimestampMs = nowMs;
+    if (barometerFresh && nowMs % 50 == 0) sample.barometerTimestampMs = nowMs;
     StateMachineUpdate update = machine.step(sample, command);
+    separationDiagnosticReported = update.snapshot.separationDiagnosticValid;
     if (update.actuatorCommandValid) recorder.apply(update.actuator);
     return update.snapshot.state;
   }
@@ -116,10 +122,20 @@ void flyToApogee(Rig& rig) {
   rig.run(FlightConfig::kBurnoutEarliestMs + 50);
   rig.sample.accelerationG = 0.2f;
   for (int i = 0; i < FlightConfig::kBurnoutSamples + 1; ++i) rig.tick();
-  assert(rig.state() == FlightState::Coast);
+  if (boosting == FlightState::Ride) {
+    assert(rig.state() == FlightState::Ride);
+    rig.sample.altitudeM = 45.0f;
+    rig.sample.separationDetected = true;
+    rig.sample.separationTimestampMs = rig.nowMs + kDtMs;
+    assert(rig.tick() == FlightState::Separated);
+    rig.run(1510);
+  }
+  const FlightState beforeApogee = boosting == FlightState::Launch
+      ? FlightState::Coast : FlightState::Recovery;
+  assert(rig.state() == beforeApogee);
 
   // 상승. 최소 비행시간 가드를 지날 때까지 고도를 올린다.
-  float altitude = 0.0f;
+  float altitude = rig.sample.altitudeM;
   const uint32_t earliestMs = boosting == FlightState::Launch
       ? kBoosterApogeeEarliestMs
       : kSustainerApogeeEarliestMs;
@@ -128,7 +144,7 @@ void flyToApogee(Rig& rig) {
     rig.sample.altitudeM = altitude;
     rig.sample.verticalVelocityMps = 20.0f;
     rig.tick();
-    assert(rig.state() == FlightState::Coast && "상승 중 조기 사출");
+    assert(rig.state() == beforeApogee && "상승 중 조기 사출");
   }
 
   // 하강 시작
@@ -266,26 +282,243 @@ void testApogeeTimeoutFiresWithoutBarometer() {
   expectFired(rig.recorder, ActuatorChannel::Heater1);
 }
 
-// 기압을 못 믿는 2단은 단간 선이 끊긴 것을 정점 신호로 받아들인다.
-void testSustainerSeparationFallback() {
+void testSustainerRecoveryTimeout(bool hardwareSeparation) {
   Rig rig(VehicleRole::Sustainer);
   rig.tick();
   rig.tick(ControlCommand::Arm);
   rig.sample.accelerationG = 8.0f;
-  for (int i = 0; i < FlightConfig::kLaunchSamples + 1; ++i) rig.tick();
+  for (int i = 0; i < FlightConfig::kLaunchSamples; ++i) rig.tick();
+  assert(rig.state() == FlightState::Ride);
+  const uint32_t launchMs = rig.nowMs;
   rig.run(FlightConfig::kBurnoutEarliestMs + 50);
   rig.sample.accelerationG = 0.2f;
   for (int i = 0; i < FlightConfig::kBurnoutSamples + 1; ++i) rig.tick();
-  assert(rig.state() == FlightState::Coast);
+  assert(rig.state() == FlightState::Ride);
 
   rig.sample.barometerValid = false;
   rig.run(500);
-  assert(rig.state() == FlightState::Coast);
+  assert(rig.tick(ControlCommand::BenchSeparationDetected) == FlightState::Ride);
+  assert(rig.machine.snapshot().separationSeen);
+  assert(!rig.separationDiagnosticReported);
+  if (hardwareSeparation) {
+    rig.sample.separationDetected = true;
+    rig.sample.separationTimestampMs = rig.nowMs + kDtMs;
+    assert(rig.tick() == FlightState::Separated);
+    assert(rig.separationDiagnosticReported);
+    assert(!rig.machine.snapshot().separationDiagnostic.altitudeValid);
+  }
+  rig.run(launchMs + kSustainerApogeeTimeoutMs - rig.nowMs - kDtMs);
+  assert(rig.state() == (hardwareSeparation ? FlightState::Recovery : FlightState::Ride));
+  assert(rig.recorder.log.empty());
 
-  rig.sample.separationDetected = true;
   rig.tick();
   assert(rig.state() == FlightState::Apogee);
-  assert(rig.machine.snapshot().reason == ReasonCode::SeparationDetected);
+  assert(rig.machine.snapshot().reason == ReasonCode::ApogeeTimeout);
+}
+
+void testSustainerSeparationTransition() {
+  struct Case {
+    uint32_t sinceSeparationMs;
+    float tiltDeg;
+    float velocityMps;
+    float altitudeM;
+    FlightState expected;
+    ReasonCode reason;
+    bool barometerValid = true;
+  };
+  const Case cases[] = {
+      {490, 19.0f, 31.0f, 45.0f, FlightState::Separated, ReasonCode::SeparationDetected},
+      {500, 19.0f, 31.0f, 45.0f, FlightState::Igniting, ReasonCode::None},
+      {1500, 19.0f, 31.0f, 45.0f, FlightState::Igniting, ReasonCode::None},
+      {10, 20.0f, 31.0f, 45.0f, FlightState::Recovery, ReasonCode::Tilt},
+      {1490, 19.0f, 30.0f, 45.0f, FlightState::Separated, ReasonCode::SeparationDetected},
+      {1500, 19.0f, 30.0f, 45.0f, FlightState::Recovery, ReasonCode::LowVelocity},
+      {1500, 19.0f, 31.0f, 44.0f, FlightState::Recovery, ReasonCode::LowAltitude},
+      {1500, 19.0f, 31.0f, 45.0f, FlightState::Recovery, ReasonCode::BarometerInvalid, false},
+      {1500, kTiltUnavailableDeg, 31.0f, 45.0f, FlightState::Recovery, ReasonCode::ImuInvalid},
+      {1510, 19.0f, 31.0f, 45.0f, FlightState::Recovery, ReasonCode::SeparationWindowExpired},
+  };
+
+  for (const Case& test : cases) {
+    Rig rig(VehicleRole::Sustainer);
+    rig.tick();
+    rig.tick(ControlCommand::Arm);
+    rig.sample.accelerationG = 8.0f;
+    rig.run(FlightConfig::kLaunchSamples * kDtMs);
+    assert(rig.state() == FlightState::Ride);
+    rig.sample.altitudeM = test.altitudeM;
+    rig.sample.barometerValid = test.barometerValid;
+    rig.run(500);
+
+    rig.sample.separationDetected = true;
+    rig.sample.separationTimestampMs = rig.nowMs + kDtMs;
+    rig.sample.tiltDeg = 19.0f;
+    assert(rig.tick() == FlightState::Separated);
+    const uint32_t beforeTestMs = test.sinceSeparationMs - kDtMs;
+    rig.run(beforeTestMs > 1490 ? 1490 : beforeTestMs);
+    assert(rig.state() == FlightState::Separated);
+
+    // Model a missed deadline sample in the 1510 ms case.
+    rig.nowMs = rig.sample.separationTimestampMs + beforeTestMs;
+    rig.sample.tiltDeg = test.tiltDeg;
+    rig.sample.integratedVelocityMps = test.velocityMps;
+    assert(rig.tick() == test.expected);
+    assert(rig.machine.snapshot().reason == test.reason);
+    if (test.expected == FlightState::Recovery) {
+      rig.sample.tiltDeg = 19.0f;
+      rig.sample.integratedVelocityMps = 31.0f;
+      assert(rig.tick() == FlightState::Recovery);
+      assert(rig.machine.snapshot().reason == test.reason);
+    }
+    assert(rig.recorder.log.empty());
+  }
+}
+
+void testSustainerBarometerLockout() {
+  struct Case {
+    bool preSeparationAltitudeValid;
+    float preSeparationAltitudeM;
+    uint32_t decisionMs;
+    FlightState expected;
+    ReasonCode reason;
+  };
+  const Case cases[] = {
+      {true, 45.0f, 500, FlightState::Igniting, ReasonCode::None},
+      {true, 44.0f, 1500, FlightState::Recovery, ReasonCode::LowAltitude},
+      {false, 45.0f, 1500, FlightState::Recovery, ReasonCode::BarometerInvalid},
+  };
+
+  for (const Case& test : cases) {
+    Rig rig(VehicleRole::Sustainer);
+    rig.tick();
+    rig.tick(ControlCommand::Arm);
+    rig.sample.accelerationG = 8.0f;
+    rig.run(FlightConfig::kLaunchSamples * kDtMs);
+    assert(rig.state() == FlightState::Ride);
+    rig.sample.barometerValid = test.preSeparationAltitudeValid;
+    rig.sample.altitudeM = test.preSeparationAltitudeM;
+    rig.sample.accelerationG = 0.2f;
+    rig.run(500);
+
+    rig.sample.separationDetected = true;
+    rig.sample.separationTimestampMs = rig.nowMs + kDtMs;
+    rig.sample.tiltDeg = 19.0f;
+    rig.sample.integratedVelocityMps = 31.0f;
+    assert(rig.tick() == FlightState::Separated);
+    assert(rig.machine.snapshot().separationDiagnostic.altitudeValid ==
+           test.preSeparationAltitudeValid);
+
+    const float peakBeforeLockout = rig.machine.snapshot().maxAltitudeM;
+    const float frozenAltitude = test.preSeparationAltitudeValid ? test.preSeparationAltitudeM : 0.0f;
+    rig.sample.barometerValid = true;
+    rig.sample.altitudeM = 65.0f;
+    rig.run(test.decisionMs - kDtMs);
+    assert(rig.state() == FlightState::Separated);
+    const auto locked = rig.machine.snapshot();
+    assert(!locked.sensor.barometerValid);
+    assert(locked.sensor.altitudeM == frozenAltitude);
+    assert(locked.maxAltitudeM == peakBeforeLockout);
+
+    assert(rig.tick() == test.expected);
+    const auto exit = rig.machine.snapshot();
+    assert(exit.reason == test.reason);
+    assert(!exit.sensor.barometerValid);
+
+    rig.barometerFresh = false;
+    assert(rig.tick() == test.expected);
+    assert(!rig.machine.snapshot().sensor.barometerValid);
+    assert(rig.machine.snapshot().maxAltitudeM == peakBeforeLockout);
+
+    rig.barometerFresh = true;
+    rig.sample.altitudeM = 50.0f;
+    rig.run(50);
+    const auto resumed = rig.machine.snapshot();
+    assert(resumed.state == test.expected);
+    assert(resumed.sensor.barometerValid && resumed.sensor.altitudeM == 50.0f);
+    assert(resumed.maxAltitudeM == 50.0f);
+    assert(rig.recorder.log.empty());
+  }
+}
+
+void testSustainerSeparationDiagnostics(bool confirmAtDeadline) {
+  Rig rig(VehicleRole::Sustainer);
+  rig.tick();
+  rig.tick(ControlCommand::Arm);
+  rig.sample.accelerationG = 8.0f;
+  rig.run(FlightConfig::kLaunchSamples * kDtMs);
+  const uint32_t launchMs = rig.nowMs;
+  rig.sample.altitudeM = 45.0f;
+  rig.run(500);
+
+  const uint32_t separationMs = rig.nowMs + kDtMs;
+  rig.sample.separationDetected = true;
+  rig.sample.separationTimestampMs = separationMs;
+  rig.sample.tiltDeg = 20.0f;
+  rig.sample.integratedVelocityMps = 30.0f;
+  assert(rig.tick() == FlightState::Separated);
+  assert(rig.separationDiagnosticReported);
+  auto diagnostic = rig.machine.snapshot().separationDiagnostic;
+  assert(diagnostic.separationMs == separationMs);
+  assert(diagnostic.altitudeValid && diagnostic.altitudeOk);
+  assert(diagnostic.preSeparationAltitudeM == 45.0f);
+  assert(!diagnostic.afterMinDelay && diagnostic.withinWindow);
+  assert(!diagnostic.tiltOk && !diagnostic.velocityOk);
+
+  rig.sample.barometerValid = false;
+  rig.sample.altitudeM = 65.0f;
+  rig.sample.tiltDeg = 19.0f;
+  rig.sample.integratedVelocityMps = 31.0f;
+  rig.sample.accelerationG = 2.99f;
+  rig.run(490);
+  assert(!rig.machine.snapshot().separationDiagnostic.afterMinDelay);
+  assert(rig.tick() == FlightState::Igniting);
+  assert(rig.separationDiagnosticReported);
+  diagnostic = rig.machine.snapshot().separationDiagnostic;
+  assert(diagnostic.afterMinDelay && diagnostic.withinWindow);
+  assert(diagnostic.tiltOk && diagnostic.velocityOk && diagnostic.altitudeOk);
+  assert(diagnostic.preSeparationAltitudeM == 45.0f);
+  const uint32_t observeStartMs = rig.nowMs;
+
+  rig.sample.accelerationG = 3.0f;
+  rig.run(40);
+  rig.imuFresh = false;
+  rig.run(50);
+  assert(rig.state() == FlightState::Igniting);  // 중복 샘플 및 공백은 연속 시간에 포함하지 않는다.
+  rig.imuFresh = true;
+  rig.run(40);
+  assert(rig.state() == FlightState::Igniting);
+  rig.sample.accelerationG = 2.99f;
+  rig.run(observeStartMs + 940 - rig.nowMs);
+  if (confirmAtDeadline) rig.sample.accelerationG = 3.0f;
+  rig.run(50);
+  assert(rig.state() == FlightState::Igniting);
+  assert(rig.machine.snapshot().sustainerIgnitionMs == 0);
+  rig.tick();
+  const auto snapshot = rig.machine.snapshot();
+  if (confirmAtDeadline) {
+    assert(snapshot.state == FlightState::Boost);
+    assert(snapshot.reason == ReasonCode::IgnitionDetected);
+    assert(snapshot.sustainerIgnitionMs == observeStartMs + 1000);
+  } else {
+    assert(snapshot.state == FlightState::Recovery);
+    assert(snapshot.reason == ReasonCode::NoIgnition);
+    rig.sample.accelerationG = 3.0f;
+    rig.run(100);
+    assert(rig.state() == FlightState::Recovery);
+    assert(rig.machine.snapshot().reason == ReasonCode::NoIgnition);
+    assert(rig.machine.snapshot().sustainerIgnitionMs == 0);
+  }
+  assert(rig.recorder.log.empty());
+  if (confirmAtDeadline) {
+    rig.run(launchMs + kSustainerApogeeTimeoutMs - rig.nowMs - kDtMs);
+    assert(rig.state() == FlightState::Boost);
+    assert(rig.recorder.log.empty());
+    rig.tick();
+    assert(rig.state() == FlightState::Apogee);
+    assert(rig.machine.snapshot().reason == ReasonCode::ApogeeTimeout);
+    rig.run(kSustainerApogeeDurationMs);
+    expectFired(rig.recorder, ActuatorChannel::Heater2);
+  }
 }
 
 // 낮은 고도에서 하강해도 기압 기반 정점 상태로 조기 전이하지 않는다.
@@ -426,8 +659,8 @@ void testFastDescentWarning(VehicleRole role) {
   assert(!rig.machine.snapshot().fastDescent);
 }
 
-void testCoastDeploymentTiming(VehicleRole role, bool detectBurnout) {
-  Rig rig(role);
+void testBoosterCoastDeploymentTiming(bool detectBurnout) {
+  Rig rig(VehicleRole::Booster);
   rig.tick();
   rig.tick(ControlCommand::Arm);
   rig.sample.accelerationG = 8.0f;
@@ -437,20 +670,15 @@ void testCoastDeploymentTiming(VehicleRole role, bool detectBurnout) {
   assert(rig.state() == FlightState::Coast);
   assert(rig.machine.snapshot().reason == (detectBurnout
       ? ReasonCode::BurnoutDetected : ReasonCode::BurnoutTimeout));
-  const unsigned expected = role == VehicleRole::Booster ? 1 : 0;
   const uint32_t coastMs = rig.nowMs;
   const uint32_t requestMs = coastMs + (detectBurnout ? 1000 : 3500);
   rig.run(requestMs - coastMs - FlightConfig::kHeaterArmSettleMs - kDtMs);
   assert(rig.recorder.log.empty());
   rig.run(FlightConfig::kHeaterArmSettleMs);
-  assert(rig.recorder.log.size() == expected);  // COMMON_ARM만 허용
+  assert(rig.recorder.log.size() == 1);  // COMMON_ARM만 허용
   rig.tick();
   rig.run(100);
   assert(rig.state() == FlightState::Coast);
-  if (expected == 0) {
-    assert(rig.recorder.log.empty());
-    return;
-  }
   assert(rig.recorder.log.size() == 2);
   const Fired& primaryOn = rig.recorder.log[1];
   assert(primaryOn.channel == ActuatorChannel::Heater1 && primaryOn.enabled);
@@ -476,9 +704,9 @@ int main() {
   for (auto role : {VehicleRole::Booster, VehicleRole::Sustainer}) {
     testInitWaitsForPeripheralsAndReportsFailure(role);
     testFastDescentWarning(role);
-    testCoastDeploymentTiming(role, true);
-    testCoastDeploymentTiming(role, false);
   }
+  testBoosterCoastDeploymentTiming(true);
+  testBoosterCoastDeploymentTiming(false);
   testDisarm();
   testBoosterDisarmsOnSensorFailure(true);
   testBoosterDisarmsOnSensorFailure(false);
@@ -486,7 +714,12 @@ int main() {
   testBoosterSingleCharge();
   testSustainerChute();
   testApogeeTimeoutFiresWithoutBarometer();
-  testSustainerSeparationFallback();
+  testSustainerRecoveryTimeout(false);
+  testSustainerRecoveryTimeout(true);
+  testSustainerSeparationTransition();
+  testSustainerBarometerLockout();
+  testSustainerSeparationDiagnostics(false);
+  testSustainerSeparationDiagnostics(true);
   testNoFalseLandingWithoutBarometer();
   testApogeeWithDeadImuMidFlight();
   testApogeeAltitudeGate();

@@ -45,6 +45,7 @@ void StageLinkTask::run() {
   Serial.println("[SEP] stage link connected (J7 LOW); detector armed");
 
   bool latched = false;
+  uint32_t separationMs = 0;
   uint32_t highSinceMs = 0;
   uint32_t lastSendMs = 0;
 
@@ -57,6 +58,7 @@ void StageLinkTask::run() {
         if (highSinceMs == 0) highSinceMs = nowMs;
         if (nowMs - highSinceMs >= FlightConfig::kSeparationDebounceMs) {
           latched = true;
+          separationMs = nowMs;
           Serial.printf("[SEP] SEPARATED at %lu ms\n",
                         static_cast<unsigned long>(nowMs));
         }
@@ -72,7 +74,7 @@ void StageLinkTask::run() {
       lastSendMs = nowMs;
       SensorMessage message;
       message.source = SensorSource::StageLink;
-      message.timestampMs = nowMs;
+      message.timestampMs = separationMs;
       message.valid = true;
       message.separationDetected = true;
       if (xQueueSend(channels_.sensor, &message, 0) != pdTRUE) {

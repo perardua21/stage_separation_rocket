@@ -8,10 +8,10 @@
 // 2단 자체 점화는 없다.
 //
 //   1단: Init -> Safe -> Armed -> Launch -> Coast -> Apogee -> Deploy -> Ground
-//   2단: Init -> Safe -> Armed -> Ride   -> Coast -> Apogee -> Deploy -> Ground
+//   2단: Init -> Safe -> Armed -> Ride -> Separated -> Igniting -> Boost -> Apogee -> Deploy -> Ground
 //
 // 1단은 연소 종료 후 분리·사출을 진행하며 이후 정점을 별도로 판정한다.
-// 2단은 자체 점화 경로가 확정되기 전까지 무동력 경로를 사용한다.
+// 2단은 가속도를 관측하며 기존 정점 판정과 회수 경로를 사용한다.
 class FlightStateMachine {
  public:
   explicit FlightStateMachine(VehicleRole role);
@@ -26,6 +26,7 @@ class FlightStateMachine {
   void stepSustainer(StateMachineUpdate& update, const SensorSample& sample,
                      ControlCommand command);
   void runBoosterDeploySequence(StateMachineUpdate& update, uint32_t now);
+  void recordSustainerSeparation(StateMachineUpdate& update, const SensorSample& sample);
   static bool elapsed(uint32_t now, uint32_t start, uint32_t duration);
   static bool confirmed(bool condition, uint8_t& count, uint8_t required);
   void transition(StateMachineUpdate& update, FlightState next,
@@ -66,6 +67,17 @@ class FlightStateMachine {
   bool fastDescent_ = false;
   bool separationSeen_ = false;
   bool heaterArmed_ = false;
+  struct BarometerAltitude {
+    uint32_t timestampMs;
+    float altitudeM;
+  };
+  std::optional<BarometerAltitude> sustainerRideAltitude_;
+  std::optional<SustainerSeparationDiagnostic> sustainerSeparation_;
+  std::optional<uint32_t> sustainerBarometerResumeMs_;
+  uint32_t sustainerIgnitingStartMs_ = 0;
+  uint32_t sustainerIgnitionMs_ = 0;
+  std::optional<uint32_t> sustainerAccelStartMs_;
+  std::optional<uint32_t> sustainerLastAccelMs_;
 
   // 사출 시퀀스 진행 단계와 마지막 단계 전이 시각.
   DeployStep deployStep_ = DeployStep::BeforeArm;

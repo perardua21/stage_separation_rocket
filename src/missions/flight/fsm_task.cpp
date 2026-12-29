@@ -3,6 +3,7 @@
 #include <Arduino.h>
 
 #include "board_pins.h"
+#include "missions/logging/flight_log_task.h"
 
 namespace {
 constexpr uint32_t kImuStaleMs = 200;
@@ -63,9 +64,14 @@ void FsmTask::run() {
     const bool boosterInFlight = isBooster && isBoosterInFlight(state);
     const bool watchBoosterSensors = isBooster &&
         (state == FlightState::Armed || boosterInFlight);
+    const bool watchSustainerRecovery = !isBooster &&
+        (state == FlightState::Ride || state == FlightState::Separated ||
+         state == FlightState::Igniting || state == FlightState::Boost ||
+         state == FlightState::Coast || state == FlightState::Recovery ||
+         state == FlightState::Apogee || state == FlightState::Deploy);
     const uint32_t lastStepMs = sample.timestampMs;
     const TickType_t wait = watchBoosterSensors ? pdMS_TO_TICKS(kBoosterPollMs)
-        : initializing ? pdMS_TO_TICKS(100) : portMAX_DELAY;
+        : (initializing || watchSustainerRecovery) ? pdMS_TO_TICKS(100) : portMAX_DELAY;
     const bool received = xQueueReceive(channels_.sensor, &message, wait) == pdTRUE;
     if (initializing) {
       using Startup = RuntimeStats::Startup;
@@ -86,7 +92,16 @@ void FsmTask::run() {
       if (message.valid) sample.batteryV = message.batteryV;
     } else if (received && message.source == SensorSource::StageLink) {
       // 단방향 래치. 한 번 true 가 되면 내려가지 않는다.
-      if (message.separationDetected) sample.separationDetected = true;
+      if (message.separationDetected && !sample.separationDetected) {
+        sample.separationDetected = true;
+        sample.separationTimestampMs = message.timestampMs;
+        if (watchSustainerRecovery) {
+          sample.timestampMs = millis();
+          sample.imuValid = sample.imuValid &&
+              !isForwardStale(sample.timestampMs, lastImuMs, kImuStaleMs);
+          evaluate = true;
+        }
+      }
     } else if (received && message.source == SensorSource::Barometer) {
       sample.altitudeM = message.altitudeM;
       sample.verticalVelocityMps = message.verticalVelocityMps;
@@ -112,26 +127,25 @@ void FsmTask::run() {
       lastImuMs = message.timestampMs;
       imuLossReported = false;
       sample.timestampMs = message.timestampMs;
+      sample.imuTimestampMs = message.timestampMs;
       sample.accelerationG = message.accelerationG;
       sample.tiltDeg = message.tiltDeg;
       sample.integratedVelocityMps = message.integratedVelocityMps;
       sample.imuValid = message.valid;
-      if (isBooster) {
-        sample.barometerValid = sample.barometerValid &&
-            !isForwardStale(message.timestampMs, lastBarometerMs, kBarometerStaleMs);
-      } else {
-        sample.barometerValid = sample.barometerValid &&
-            message.timestampMs - lastBarometerMs <= kBarometerStaleMs;
-      }
+      sample.barometerValid = sample.barometerValid &&
+          !isForwardStale(message.timestampMs, lastBarometerMs, kBarometerStaleMs);
       evaluate = true;
     }
 
     if (!evaluate) {
       const uint32_t now = millis();
       const uint32_t imuLimitMs = boosterInFlight ? kBoosterImuSilenceMs : kImuStaleMs;
-      // 센서 큐가 조용하거나 다른 입력만 올 때도 1단 타이머를 평가한다.
-      if (!watchBoosterSensors || !isForwardStale(now, lastImuMs, imuLimitMs) ||
-          !isForwardStale(now, lastStepMs, kBoosterPollMs - 1)) {
+      // 센서 큐가 조용하거나 다른 입력만 올 때도 회수 타이머를 평가한다.
+      const bool boosterPoll = watchBoosterSensors && isForwardStale(now, lastImuMs, imuLimitMs) &&
+          isForwardStale(now, lastStepMs, kBoosterPollMs - 1);
+      const bool sustainerPoll = watchSustainerRecovery &&
+          isForwardStale(now, lastStepMs, kImuStaleMs);
+      if (!boosterPoll && !sustainerPoll) {
         continue;
       }
       sample.timestampMs = now;
@@ -140,7 +154,8 @@ void FsmTask::run() {
       sample.barometerValid = sample.barometerValid &&
           !isForwardStale(now, lastBarometerMs, kBarometerStaleMs);
     }
-    if (isBooster && sample.timestampMs - lastStepMs >= 0x80000000u) {
+    if ((isBooster || watchSustainerRecovery) &&
+        sample.timestampMs - lastStepMs >= 0x80000000u) {
       // 타이머 갱신 뒤 지연된 센서 메시지가 들어와도 FSM 시각은 역행하지 않는다.
       sample.timestampMs = lastStepMs;
     }
@@ -187,6 +202,15 @@ void FsmTask::run() {
                     flightStateName(update.snapshot.state),
                     reasonCodeName(update.snapshot.reason),
                     static_cast<unsigned long>(update.snapshot.timestampMs));
+      if (update.snapshot.state == FlightState::Boost) {
+        Serial.printf("[S2 BOOST] T_ign=%lu ms\n",
+                      static_cast<unsigned long>(update.snapshot.sustainerIgnitionMs));
+      }
+    }
+
+    if (update.snapshot.separationDiagnosticValid) {
+      Serial.print("[S2 SEP CHECK] ");
+      writeSeparationDiagnosticRow(Serial, update.snapshot);
     }
 
     if (update.actuatorCommandValid &&

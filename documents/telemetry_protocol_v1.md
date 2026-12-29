@@ -166,14 +166,28 @@ E22 기본값이 2.4 kbps면 32 바이트 프레임 하나가 약 107 ms를 쓴�
 
 ## 6. 지상국
 
-빵판 ESP32 + E22만으로 동작한다. 센서도 SD도 화약도 없다.
+지상국 ESP32에 E22를 연결하고, 보드에 해당하는 환경을 선택한다.
 
-```
+```bash
+# 일반 ESP32 지상국
 pio run -e ground -t upload -t monitor
+
+# ESP32-C3 Super Mini 지상국
+pio run -e ground_c3 -t upload -t monitor
 ```
 
-핀 배선은 `src/diagnostics/ground_station_main.cpp` 위쪽 상수에서 고친다.
-보드가 ESP32-S3면 `platformio.ini`의 `[env:ground]`에서 `board`를 바꾼다.
+| E22 신호 | 일반 ESP32 | ESP32-C3 Super Mini |
+|---|---|---|
+| TXD → 보드 RX | GPIO16 | GPIO4 |
+| RXD ← 보드 TX | GPIO17 | GPIO5 |
+| M0 | GPIO21 | GPIO6 |
+| M1 | GPIO22 | GPIO7 |
+| AUX | GPIO23 | GPIO10 |
+| GND | GND | GND |
+
+C3는 내장 USB CDC를 콘솔에 사용한다. USB 포트가 목록에 없거나 업로드가
+`Connecting...`에서 실패하면 `BOOT`를 누른 채 `RESET`을 한 번 누르고,
+`BOOT`를 놓은 뒤 업로드한다. 부팅 배너는 `NURA ground station (protocol v1)`이다.
 
 ### 콘솔 명령
 

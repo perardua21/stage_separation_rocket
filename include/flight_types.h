@@ -6,15 +6,14 @@ enum class VehicleRole : uint8_t { Booster = 0, Sustainer = 1 };
 
 // 현재 구성에서 실제로 사용하는 흐름
 //   1단: Init -> Safe -> Armed -> Launch -> Coast -> Apogee -> Deploy -> Ground
-//   2단: Init -> Safe -> Armed -> Ride   -> Coast -> Apogee -> Deploy -> Ground
+//   2단: Init -> Safe -> Armed -> Ride -> Separated -> Igniting -> Boost -> Apogee -> Deploy -> Ground
+//        가속도가 확인되지 않으면 Coast를 거쳐 회수한다.
+//        분리 미감지 시 Ride에서 Apogee 타임아웃으로 회수한다.
 //
 // Apogee 는 "정점 판정 + 화약 발사 시퀀스 실행" 구간이고, Deploy 는 "사출
 // 이후 하강 감시" 구간이다. 이름이 직관과 어긋나지만 지상 로그 파서와
 // 기존 문서가 이미 이 이름을 쓰고 있어 유지한다.
 //
-// Separating / Separated / Igniting / Boost / Recovery 는 2단 자체 점화가
-// 있던 설계의 잔재다. 지금 구성에서는 진입하지 않는다. 나중에 2단 모터를
-// 달면 다시 쓸 수 있도록 enum 값만 남겨 둔다.
 enum class FlightState : uint8_t {
   Init,
   Safe,
@@ -22,11 +21,11 @@ enum class FlightState : uint8_t {
   Launch,      // 1단: 추진 구간 (스택 전체가 올라감)
   Separating,  // 미사용
   Ride,        // 2단: 1단에 실려 올라가는 구간
-  Separated,   // 미사용
-  Igniting,    // 미사용
-  Boost,       // 미사용
+  Separated,   // 2단: J7 분리 확인 후 센서 조건 기록
+  Igniting,    // 2단: 가속도 확인 대기
+  Boost,       // 2단: 가속도 확인 완료
   Coast,       // 추진 종료 후 정점까지
-  Recovery,    // 미사용
+  Recovery,    // 2단: 분리 후 점화 조건 미충족으로 회수
   Apogee,      // 정점 판정 + 화약 발사 시퀀스
   Deploy,      // 사출 후 하강 감시
   Ground,
@@ -55,6 +54,7 @@ enum class ReasonCode : uint8_t {
   LandingTimeout,
   ImuInvalid,
   BarometerInvalid,
+  SeparationWindowExpired,
 };
 
 enum class ControlCommand : uint8_t {
@@ -76,7 +76,9 @@ inline constexpr float kTiltUnavailableDeg = -1.0f;
 
 struct SensorSample {
   uint32_t timestampMs = 0;
+  uint32_t imuTimestampMs = 0;
   uint32_t barometerTimestampMs = 0;
+  uint32_t separationTimestampMs = 0;
   float accelerationG = 1.0f;
   float altitudeM = 0.0f;
   float verticalVelocityMps = 0.0f;
@@ -113,6 +115,17 @@ struct ActuatorCommand {
   bool enabled = false;
 };
 
+struct SustainerSeparationDiagnostic {
+  uint32_t separationMs = 0;
+  float preSeparationAltitudeM = 0.0f;
+  bool altitudeValid = false;
+  bool afterMinDelay = false;
+  bool withinWindow = false;
+  bool tiltOk = false;
+  bool velocityOk = false;
+  bool altitudeOk = false;
+};
+
 struct FlightSnapshot {
   uint32_t timestampMs = 0;
   VehicleRole role = VehicleRole::Booster;
@@ -126,11 +139,15 @@ struct FlightSnapshot {
   bool fastDescent = false;
   uint32_t droppedLogFrames = 0;
   uint32_t droppedTelemetryFrames = 0;
+  uint32_t sustainerIgnitionMs = 0;
+  bool separationDiagnosticValid = false;
+  SustainerSeparationDiagnostic separationDiagnostic{};
 };
 
 struct StateMachineUpdate {
   FlightSnapshot snapshot{};
   bool stateChanged = false;
+  bool reportSeparationDiagnostic = false;
   bool actuatorCommandValid = false;
   ActuatorCommand actuator{};
 };
