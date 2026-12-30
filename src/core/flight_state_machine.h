@@ -4,14 +4,8 @@
 
 #include "flight_types.h"
 
-// 1단 화약 한 발로 단 분리와 1단 낙하산을 동시에 처리하는 구성의 상태머신.
-//
-//
-//   1단: Init -> Safe -> Armed -> Launch -> Coast -> Apogee -> Deploy -> Ground
-//   2단: Init -> Safe -> Armed -> Ride -> Separated -> Igniting -> Boost -> Apogee -> Deploy -> Ground
-//
-// 1단은 연소 종료 후 분리·사출을 진행하며 이후 정점을 별도로 판정한다.
-// 2단은 가속도를 관측하며 기존 정점 판정과 회수 경로를 사용한다.
+// 1단은 Separating에서 단 분리(CH1), Apogee에서 낙하산 사출(CH2)을 진행한다.
+// 2단은 가속도로 점화를 확인하고, 정점에서 CH2로 회수한다.
 class FlightStateMachine {
  public:
   explicit FlightStateMachine(VehicleRole role);
@@ -25,8 +19,8 @@ class FlightStateMachine {
                    ControlCommand command);
   void stepSustainer(StateMachineUpdate& update, const SensorSample& sample,
                      ControlCommand command);
-  void runBoosterDeploySequence(StateMachineUpdate& update, uint32_t now);
   void recordSustainerSeparation(StateMachineUpdate& update, const SensorSample& sample);
+  bool boosterBarometerLocked(uint32_t barometerMs) const;
   bool sustainerIgnitionBarometerLocked(uint32_t barometerMs) const;
   static bool elapsed(uint32_t now, uint32_t start, uint32_t duration);
   static bool confirmed(bool condition, uint8_t& count, uint8_t required);
@@ -35,6 +29,9 @@ class FlightStateMachine {
   void commandActuator(StateMachineUpdate& update, ActuatorChannel channel,
                        bool enabled, uint32_t nowMs);
   void trackPeakAltitude(const SensorSample& sample);
+  bool acceptApogeeBarometerSample(const SensorSample& sample);
+  bool confirmApogeeDrop(const SensorSample& sample, bool detectionEnabled);
+  static std::optional<float> predictApogeeAltitude(const SensorSample& sample);
   void updateLanding(StateMachineUpdate& update, const SensorSample& sample,
                      bool timedOut);
 
@@ -55,8 +52,8 @@ class FlightStateMachine {
   ReasonCode reason_ = ReasonCode::None;
   SensorSample lastSample_{};
   uint32_t launchMs_ = 0;
-  uint32_t coastMs_ = 0;
-  ReasonCode coastReason_ = ReasonCode::None;
+  std::optional<uint32_t> boosterSeparationMs_;
+  bool boosterChuteAlreadyRequested_ = false;
   uint32_t apogeeMs_ = 0;
   uint32_t primaryDeployMs_ = 0;
   float maxAltitudeM_ = 0.0f;

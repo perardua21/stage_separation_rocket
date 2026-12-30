@@ -7,7 +7,7 @@
 enum class VehicleRole : uint8_t { Booster = 0, Sustainer = 1 };
 
 // 현재 구성에서 실제로 사용하는 흐름
-//   1단: Init -> Safe -> Armed -> Launch -> Coast -> Apogee -> Deploy -> Ground
+//   1단: Init -> Safe -> Armed -> Launch -> Separating -> Coast -> Apogee -> Deploy -> Ground
 //   2단: Init -> Safe -> Armed -> Ride -> Separated -> Igniting -> Boost -> Apogee -> Deploy -> Ground
 //        가속도가 확인되지 않으면 Coast를 거쳐 회수한다.
 //        분리 미감지 시 Ride에서 Apogee 타임아웃으로 회수한다.
@@ -21,13 +21,13 @@ enum class FlightState : uint8_t {
   Safe,
   Armed,
   Launch,      // 1단: 추진 구간 (스택 전체가 올라감)
-  Separating,  // 미사용
+  Separating,  // 1단: 단 분리 출력 및 확인
   Ride,        // 2단: 1단에 실려 올라가는 구간
   Separated,   // 2단: J7 분리 확인 후 센서 조건 기록
   Igniting,    // 2단: 가속도 확인 대기
   Boost,       // 2단: 가속도 확인 완료
   Coast,       // 추진 종료 후 정점까지
-  Recovery,    // 2단: 분리 후 점화 조건 미충족으로 회수
+  Recovery,    // 1단: 분리 미확인 / 2단: 점화 조건 미충족으로 회수
   Apogee,      // 정점 판정 + 화약 발사 시퀀스
   Deploy,      // 사출 후 하강 감시
   Ground,
@@ -57,6 +57,7 @@ enum class ReasonCode : uint8_t {
   ImuInvalid,
   BarometerInvalid,
   SeparationWindowExpired,
+  RebootRecovery,
 };
 
 enum class ControlCommand : uint8_t {
@@ -68,10 +69,12 @@ enum class ControlCommand : uint8_t {
 
 enum class ActuatorChannel : uint8_t {
   None,
-  Heater1,   // 1단: 분리 + 1단 낙하산 (한 발) / 2단: 미사용
-  Heater2,   // 1단: 백업(장착 시) / 2단: 2단 낙하산
+  Heater1,   // 1단: 단 분리 / 2단: 점화
+  Heater2,   // 각 단 낙하산 사출
   CommonArm, // HEAT_ARM. 두 채널 공통 전원 스위치
 };
+
+enum class BoosterBootCheck : uint8_t { Pending, Normal, Recovery, RecoveryChuteRequested };
 
 // Valid tilt is the angle in degrees between BNO085 -Y and upward vertical.
 inline constexpr float kTiltUnavailableDeg = -1.0f;
@@ -92,6 +95,7 @@ struct SensorSample {
   bool separationDetected = false;
   bool peripheralsReady = true;
   bool initializationFailed = false;
+  BoosterBootCheck boosterBootCheck = BoosterBootCheck::Pending;
 };
 
 enum class SensorSource : uint8_t { Imu, Barometer, Power, StageLink };
@@ -109,6 +113,8 @@ struct SensorMessage {
   float batteryV = 0.0f;
   bool valid = false;
   bool separationDetected = false;
+  BoosterBootCheck boosterBootCheck = BoosterBootCheck::Pending;
+  float groundReferenceAltitudeM = 0.0f;
 };
 
 struct ActuatorCommand {

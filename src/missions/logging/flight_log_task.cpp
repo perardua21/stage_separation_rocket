@@ -74,16 +74,16 @@ void FlightLogTask::run() {
     } else {
       writeFlightLogHeader(file);
     }
+    const char* apogeePath = role_ == VehicleRole::Booster ? "/s1_coast_apogee.csv"
+                                                         : "/s2_coast_apogee.csv";
+    apogeeFile = SD.open(apogeePath, FILE_APPEND);
+    if (!apogeeFile) {
+      Serial.printf("[SD] %s open FAILED\n", apogeePath);
+    } else if (apogeeFile.size() == 0) {
+      apogeeFile.println("ms,baro_ms,alt_m,vel_mps,predicted_apogee_m");
+    }
   }
   if (role_ == VehicleRole::Sustainer) {
-    if (sdReady) {
-      apogeeFile = SD.open("/s2_coast_apogee.csv", FILE_APPEND);
-      if (!apogeeFile) {
-        Serial.println("[SD] /s2_coast_apogee.csv open FAILED");
-      } else if (apogeeFile.size() == 0) {
-        apogeeFile.println("ms,baro_ms,alt_m,vel_mps,predicted_apogee_m");
-      }
-    }
     // 기존 파일을 보존하기 위해 마운트 실패 시 자동 포맷하지 않는다.
     if (LittleFS.begin(false)) {
       flashFile = LittleFS.open("/s2_recovery.csv", FILE_APPEND);

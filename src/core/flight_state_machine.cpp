@@ -1,8 +1,14 @@
 #include "core/flight_state_machine.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "flight_config.h"
+
+namespace {
+constexpr uint32_t kApogeeBarometerMaxAgeMs = 250;
+constexpr float kGravityMps2 = 9.80665f;
+}  // namespace
 
 FlightStateMachine::FlightStateMachine(VehicleRole role) : role_(role) {}
 
@@ -24,7 +30,8 @@ StateMachineUpdate FlightStateMachine::step(const SensorSample& sample,
   const bool separationBarometerLocked = state_ == FlightState::Separated ||
       (sustainerBarometerResumeMs_ &&
        sample.barometerTimestampMs - *sustainerBarometerResumeMs_ >= 0x80000000u);
-  if (separationBarometerLocked || sustainerIgnitionBarometerLocked(sample.barometerTimestampMs)) {
+  if (boosterBarometerLocked(sample.barometerTimestampMs) || separationBarometerLocked ||
+      sustainerIgnitionBarometerLocked(sample.barometerTimestampMs)) {
     lastSample_.barometerValid = false;
   }
 
@@ -38,7 +45,7 @@ StateMachineUpdate FlightStateMachine::step(const SensorSample& sample,
   if (command == ControlCommand::Disarm && state_ == FlightState::Armed) {
     transition(update, FlightState::Safe, ReasonCode::None, sample.timestampMs);
   } else if (role_ == VehicleRole::Booster) {
-    stepBooster(update, sample, command);
+    stepBooster(update, lastSample_, command);
   } else {
     stepSustainer(update, lastSample_, command);
   }
@@ -87,10 +94,11 @@ void FlightStateMachine::transition(StateMachineUpdate& update,
   if (next == FlightState::Launch || next == FlightState::Ride) {
     launchMs_ = nowMs;
   }
-  if (next == FlightState::Coast && role_ == VehicleRole::Booster) {
-    coastMs_ = nowMs;
-    coastReason_ = reason;
+  if (next == FlightState::Separating && role_ == VehicleRole::Booster) {
     advanceDeployStep(DeployStep::BeforeArm, nowMs);
+  }
+  if (next == FlightState::Coast && role_ == VehicleRole::Booster) {
+    maxAltitudeM_ = 0.0f;
   }
 
   if (next == FlightState::Igniting) {
@@ -104,8 +112,11 @@ void FlightStateMachine::transition(StateMachineUpdate& update,
   }
   if (next == FlightState::Apogee) {
     apogeeMs_ = nowMs;
-    // 1단은 COAST에서 시작한 시퀀스를 이어 간다.
-    if (role_ == VehicleRole::Sustainer) {
+    if (boosterChuteAlreadyRequested_) {
+      // 이전 전원 주기의 CH2 요청 시각을 알 수 없으므로 착지 타이머는 지금 시작한다.
+      primaryDeployMs_ = nowMs;
+      advanceDeployStep(DeployStep::Complete, nowMs);
+    } else {
       advanceDeployStep(DeployStep::BeforeArm, nowMs);
     }
   }
@@ -120,6 +131,45 @@ void FlightStateMachine::trackPeakAltitude(const SensorSample& sample) {
   if (sample.barometerValid) {
     maxAltitudeM_ = std::max(maxAltitudeM_, sample.altitudeM);
   }
+}
+
+bool FlightStateMachine::acceptApogeeBarometerSample(const SensorSample& sample) {
+  if (!sample.barometerValid || !std::isfinite(sample.altitudeM)) {
+    apogeeCount_ = 0;
+    return false;
+  }
+  const uint32_t barometerMs = sample.barometerTimestampMs;
+  const uint32_t ageMs = sample.timestampMs - barometerMs;
+  // 다음 IMU 갱신보다 먼저 도착한 기압 표본은 해당 시각까지 기다린다.
+  if (ageMs >= 0x80000000u) return false;
+  if (ageMs > kApogeeBarometerMaxAgeMs) {
+    apogeeCount_ = 0;
+    return false;
+  }
+  if (lastApogeeBarometerMs_) {
+    const uint32_t gapMs = barometerMs - *lastApogeeBarometerMs_;
+    if (gapMs == 0 || gapMs >= 0x80000000u) return false;
+    if (gapMs > kApogeeBarometerMaxAgeMs) apogeeCount_ = 0;
+  }
+  lastApogeeBarometerMs_ = barometerMs;
+  return true;
+}
+
+bool FlightStateMachine::confirmApogeeDrop(const SensorSample& sample, bool detectionEnabled) {
+  return confirmed(detectionEnabled &&
+                       sample.altitudeM < maxAltitudeM_ - FlightConfig::kApogeeDropM &&
+                       std::isfinite(sample.verticalVelocityMps) &&
+                       sample.verticalVelocityMps <= 0.0f,
+                   apogeeCount_, FlightConfig::kApogeeSamples);
+}
+
+std::optional<float> FlightStateMachine::predictApogeeAltitude(const SensorSample& sample) {
+  if (!std::isfinite(sample.verticalVelocityMps)) return std::nullopt;
+  // 공기저항을 제외한 관성 상승 거리. 하강 중에는 추가 상승 거리가 0이다.
+  const float ascentMps = std::max(0.0f, sample.verticalVelocityMps);
+  const float predictedApogeeM = sample.altitudeM + ascentMps * ascentMps / (2.0f * kGravityMps2);
+  if (!std::isfinite(predictedApogeeM)) return std::nullopt;
+  return predictedApogeeM;
 }
 
 void FlightStateMachine::updateLanding(StateMachineUpdate& update,

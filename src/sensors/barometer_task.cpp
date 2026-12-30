@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+
+#include "flight_config.h"
 
 namespace {
 constexpr uint32_t kPeriodMs = 50;
@@ -32,6 +35,10 @@ void BarometerTask::run() {
   uint32_t initialSamples = 0;
   float initialSumM = 0.0f;
   float baselineAltitudeM = 0.0f;
+  BoosterBootCheck bootCheck = boosterBootRecord_ ? BoosterBootCheck::Pending
+                                                  : BoosterBootCheck::Normal;
+  std::array<float, 3> bootAltitudes{};
+  size_t bootAltitudeCount = 0;
 
   // 2) ARM 때의 재영점. 수집하는 동안에도 직전 영점으로 계속 valid 값을
   //    내보낸다. 새 평균이 완성되는 순간에만 영점을 교체한다. 그래서
@@ -71,11 +78,31 @@ void BarometerTask::run() {
     }
 
     Bmp388Reading reading;
-    if (ready && barometer_.read(reading, nowMs)) {
+    if (ready && barometer_.read(reading, nowMs) && std::isfinite(reading.absoluteAltitudeM)) {
       bool valid = false;
       float verticalVelocityMps = 0.0f;
 
-      if (!haveBaseline) {
+      if (bootCheck == BoosterBootCheck::Pending) {
+        bootAltitudes[bootAltitudeCount++] = reading.absoluteAltitudeM;
+        if (bootAltitudeCount == bootAltitudes.size()) {
+          std::sort(bootAltitudes.begin(), bootAltitudes.end());
+          const auto& saved = *boosterBootRecord_;
+          const float relativeAltitudeM = bootAltitudes[1] - saved.groundAltitudeM;
+          if (std::isfinite(relativeAltitudeM) &&
+              FlightConfig::boosterRestartRecoveryNeeded(relativeAltitudeM)) {
+            baselineAltitudeM = saved.groundAltitudeM;
+            filteredAltitudeM = previousAltitudeM = relativeAltitudeM;
+            previousSampleMs = reading.sampleMs;
+            haveBaseline = valid = true;
+            bootCheck = saved.chuteRequested ? BoosterBootCheck::RecoveryChuteRequested
+                                            : BoosterBootCheck::Recovery;
+            Serial.printf("[BARO] restored flight zero %.2f m abs; reboot altitude %.2f m\n",
+                          baselineAltitudeM, relativeAltitudeM);
+          } else {
+            bootCheck = BoosterBootCheck::Normal;
+          }
+        }
+      } else if (!haveBaseline) {
         // Give the baseline its full window after the HAL startup warmup.
         if (initialSamples == 0) initialStartMs = reading.sampleMs;
         initialSumM += reading.absoluteAltitudeM;
@@ -132,6 +159,8 @@ void BarometerTask::run() {
       message.altitudeM = filteredAltitudeM;
       message.verticalVelocityMps = verticalVelocityMps;
       message.valid = valid;
+      message.boosterBootCheck = bootCheck;
+      message.groundReferenceAltitudeM = baselineAltitudeM;
       if (xQueueSend(channels_.sensor, &message, 0) != pdTRUE) {
         ++stats_.droppedSensorSamples;
       }

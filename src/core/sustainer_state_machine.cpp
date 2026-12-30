@@ -1,6 +1,5 @@
 #include "core/flight_state_machine.h"
 
-#include <algorithm>
 #include <cmath>
 
 #include "flight_config.h"
@@ -31,7 +30,6 @@ constexpr uint32_t kSustainerBoostEarliestMs = 1000;
 constexpr uint32_t kSustainerBoostTimeoutMs = 2200;
 constexpr uint32_t kSustainerApogeeEarliestFromIgnitionMs = 6000;
 constexpr uint32_t kSustainerApogeeTimeoutFromIgnitionMs = 12000;
-constexpr float kGravityMps2 = 9.80665f;
 
 bool hasSustainerIgnitionAcceleration(const SensorSample& sample) {
   return sample.imuValid && std::isfinite(sample.accelerationG) &&
@@ -239,43 +237,15 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
         break;
       }
 
-      if (!sample.barometerValid || !std::isfinite(sample.altitudeM)) {
-        apogeeCount_ = 0;
-        break;
-      }
-      const uint32_t barometerMs = sample.barometerTimestampMs;
-      const uint32_t ageMs = now - barometerMs;
-      // 기압 메시지의 시각이 현재 IMU 갱신 시각보다 앞서면 다음 갱신에서 평가한다.
-      if (ageMs >= 0x80000000u) break;
-      if (ageMs > kSustainerBarometerMaxAgeMs) {
-        apogeeCount_ = 0;
-        break;
-      }
-      if (lastApogeeBarometerMs_) {
-        const uint32_t gapMs = barometerMs - *lastApogeeBarometerMs_;
-        if (gapMs == 0 || gapMs >= 0x80000000u) break;
-        if (gapMs > kSustainerBarometerMaxAgeMs) apogeeCount_ = 0;
-      }
-      lastApogeeBarometerMs_ = barometerMs;
+      if (!acceptApogeeBarometerSample(sample)) break;
       trackPeakAltitude(sample);
 
-      const bool velocityValid = std::isfinite(sample.verticalVelocityMps);
-      if (confirmed(elapsed(barometerMs, sustainerIgnitionMs_,
-                            kSustainerApogeeEarliestFromIgnitionMs) &&
-                        sample.altitudeM < maxAltitudeM_ - FlightConfig::kApogeeDropM &&
-                        velocityValid &&
-                        sample.verticalVelocityMps <= 0.0f,
-                    apogeeCount_, FlightConfig::kApogeeSamples)) {
+      const bool detectionEnabled = elapsed(sample.barometerTimestampMs, sustainerIgnitionMs_,
+                                            kSustainerApogeeEarliestFromIgnitionMs);
+      if (confirmApogeeDrop(sample, detectionEnabled)) {
         transition(update, FlightState::Apogee, ReasonCode::ApogeeDetected, now);
-        break;
-      }
-
-      if (velocityValid) {
-        // 공기저항을 제외한 관성 상승 거리. 하강 중에는 추가 상승 거리가 0이다.
-        const float ascentMps = std::max(0.0f, sample.verticalVelocityMps);
-        const float predictedApogeeM =
-            sample.altitudeM + ascentMps * ascentMps / (2.0f * kGravityMps2);
-        if (std::isfinite(predictedApogeeM)) update.predictedApogeeM = predictedApogeeM;
+      } else {
+        update.predictedApogeeM = predictApogeeAltitude(sample);
       }
       break;
     }

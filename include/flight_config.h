@@ -2,8 +2,6 @@
 
 #include <stdint.h>
 
-// 1단 화약 한 발이 단 분리와 1단 낙하산 사출을 동시에 수행하는 구성.
-// 현 2단 로직은 자체 점화 경로가 확정되기 전까지 낙하산 회수만 담당한다.
 namespace FlightConfig {
 
 // ── 공통 판정 ────────────────────────────────────────────────
@@ -19,14 +17,17 @@ constexpr uint32_t kLandingWindowMs = 5000;
 
 // ── 연소 구간 ────────────────────────────────────────────────
 // TODO: 1단 모터 데이터시트로 확정. 연소시간 + 0.3 s.
-// 1단의 연소 종료 감지와 타임아웃은 모두 COAST 진입 시각을 기준으로
-// 이후 분리·사출 타이머를 시작한다.
 constexpr uint32_t kBurnoutEarliestMs = 500;
 constexpr uint32_t kBurnoutTimeoutMs = 1300;
 
 // 정점 타임아웃과 판정 허용 시각은 각 단의 상태머신 파일에서 지정한다.
 // 최소 최고고도는 기압 기반 정점 판정에만 적용된다.
 constexpr float kMinApogeeAltitudeM = 30.0f;
+constexpr float kBoosterRestartRecoveryAltitudeM = 20.0f;
+
+constexpr bool boosterRestartRecoveryNeeded(float relativeAltitudeM) {
+  return relativeAltitudeM >= kBoosterRestartRecoveryAltitudeM;
+}
 
 // ── 사출 시퀀스 ──────────────────────────────────────────────
 // HEAT_ARM(공통 전원)을 올리고 안정될 때까지 기다린 뒤 채널을 켠다.

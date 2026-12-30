@@ -5,6 +5,7 @@
 #include "hal/battery_voltage_hal.h"
 #include "hal/bmp388_hal.h"
 #include "hal/bno085_hal.h"
+#include "hal/booster_flight_store.h"
 #include "hal/flight_actuator_output.h"
 #include "missions/flight/fsm_task.h"
 #include "missions/logging/flight_log_task.h"
@@ -33,10 +34,11 @@ class FlightControllerApp {
   Bno085Hal imuHal_;
   Bmp388Hal barometerHal_;
   BatteryVoltageHal batteryHal_;
+  BoosterFlightStore boosterFlightStore_;
   ImuTask imuTask_{imuHal_, channels_, stats_};
   BarometerTask barometerTask_{barometerHal_, channels_, stats_};
   PowerSenseTask powerSenseTask_{batteryHal_, channels_, stats_};
-  FsmTask fsmTask_{kBuildRole, channels_, stats_};
+  FsmTask fsmTask_{kBuildRole, channels_, stats_, boosterFlightStore_};
   StageLinkTask stageLinkTask_{channels_, stats_};
   ActuatorTask actuatorTask_{channels_, actuatorOutput_};
   FlightLogTask flightLogTask_{kBuildRole, channels_, stats_};

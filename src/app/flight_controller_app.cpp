@@ -33,7 +33,7 @@ bool FlightControllerApp::setup(uint32_t nowMs) {
   Serial.printf("  OUTPUTS : %s\n", FlightActuatorOutput::modeName());
   Serial.printf("  PYRO    : %s\n",
                 kBuildRole == VehicleRole::Booster
-                    ? "CH1 = separation + stage-1 chute (single charge)"
+                    ? "CH1 = separation, CH2 = stage-1 chute"
                     : "CH2 = stage-2 chute");
   Serial.println("========================================");
   Serial.println(BuzzerTask::kMuted ? "buzzer: MUTED (INDOOR TEST)"
@@ -43,6 +43,11 @@ bool FlightControllerApp::setup(uint32_t nowMs) {
   BuzzerTask::playRoleCue(kBuildRole);
 
   if (!channels_.create()) failSafe("queue allocation");
+
+  if (kBuildRole == VehicleRole::Booster) {
+    if (!boosterFlightStore_.begin()) Serial.println("[RECOVERY] NVS unavailable");
+    barometerTask_.setBoosterBootRecord(boosterFlightStore_.record());
+  }
 
   if (!imuTask_.start(kStateCore) ||
       !barometerTask_.start(kStateCore) ||

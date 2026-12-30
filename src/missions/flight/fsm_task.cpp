@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include <cmath>
+
 #include "board_pins.h"
 #include "missions/logging/flight_log_task.h"
 
@@ -23,7 +25,8 @@ static_assert(isForwardStale(1201u, 1000u, kImuStaleMs));
 static_assert(isForwardStale(200u, 0xffffffffu, kImuStaleMs));
 
 bool isBoosterInFlight(FlightState state) {
-  return state == FlightState::Launch || state == FlightState::Coast ||
+  return state == FlightState::Launch || state == FlightState::Separating ||
+         state == FlightState::Coast || state == FlightState::Recovery ||
          state == FlightState::Apogee || state == FlightState::Deploy;
 }
 
@@ -56,6 +59,7 @@ void FsmTask::run() {
   bool imuLossReported = false;
   bool boosterImuWasInvalid = false;
   bool boosterBarometerWasInvalid = false;
+  std::optional<float> boosterGroundReferenceM;
   const bool isBooster = machine_.snapshot().role == VehicleRole::Booster;
 
   for (;;) {
@@ -73,6 +77,7 @@ void FsmTask::run() {
     const TickType_t wait = watchBoosterSensors ? pdMS_TO_TICKS(kBoosterPollMs)
         : (initializing || watchSustainerRecovery) ? pdMS_TO_TICKS(100) : portMAX_DELAY;
     const bool received = xQueueReceive(channels_.sensor, &message, wait) == pdTRUE;
+    const bool receivedBarometer = received && message.source == SensorSource::Barometer;
     if (initializing) {
       using Startup = RuntimeStats::Startup;
       const Startup imu = stats_.imuStartup;
@@ -81,10 +86,13 @@ void FsmTask::run() {
       const Startup radio = stats_.radioStartup;
       sample.peripheralsReady = (sd == Startup::Ready || sd == Startup::Skipped) &&
                                 radio == Startup::Ready;
-      sample.initializationFailed = imu == Startup::Failed ||
-          barometer == Startup::Failed || sd == Startup::Failed;
+      if (isBooster && receivedBarometer) sample.boosterBootCheck = message.boosterBootCheck;
+      const bool bootCheckPending = isBooster && sample.boosterBootCheck == BoosterBootCheck::Pending &&
+          barometer != Startup::Failed;
+      sample.initializationFailed = !bootCheckPending &&
+          (imu == Startup::Failed || barometer == Startup::Failed || sd == Startup::Failed);
     }
-    const bool reportingStartupFailure = initializing && sample.initializationFailed;
+    const bool reportingStartupFailure = initializing && sample.initializationFailed && !receivedBarometer;
     bool evaluate = reportingStartupFailure;
     if (reportingStartupFailure) {
       sample.timestampMs = millis();
@@ -102,15 +110,30 @@ void FsmTask::run() {
           evaluate = true;
         }
       }
-    } else if (received && message.source == SensorSource::Barometer) {
+    } else if (receivedBarometer) {
       sample.altitudeM = message.altitudeM;
       sample.verticalVelocityMps = message.verticalVelocityMps;
       sample.barometerValid = message.valid;
       sample.barometerTimestampMs = message.timestampMs;
       lastBarometerMs = message.timestampMs;
 
+      if (isBooster && message.valid && std::isfinite(message.groundReferenceAltitudeM)) {
+        boosterGroundReferenceM = message.groundReferenceAltitudeM;
+      }
+      if (initializing && isBooster && sample.boosterBootCheck == BoosterBootCheck::Normal &&
+          boosterFlightStore_.record() && !boosterFlightStore_.clear()) {
+        Serial.println("[RECOVERY] failed to clear prior flight record");
+      }
+      const bool restoredBoosterReference = isBooster && message.valid &&
+          (message.boosterBootCheck == BoosterBootCheck::Recovery ||
+           message.boosterBootCheck == BoosterBootCheck::RecoveryChuteRequested);
+      const bool startupBarometerUpdate = initializing &&
+          (sample.initializationFailed || restoredBoosterReference);
       // IMU가 중단되면 기압계 샘플로 고도 기반 전이와 타임아웃을 평가한다.
-      if (lastImuMs != 0 && isForwardStale(message.timestampMs, lastImuMs, kImuStaleMs)) {
+      if (startupBarometerUpdate) {
+        sample.timestampMs = message.timestampMs;
+        evaluate = true;
+      } else if (lastImuMs != 0 && isForwardStale(message.timestampMs, lastImuMs, kImuStaleMs)) {
         if (!boosterInFlight && !imuLossReported) {
           imuLossReported = true;
           Serial.printf("[FSM] IMU stale: baro=%lu ms, last_imu=%lu ms, diff=%lu ms\n",
@@ -197,6 +220,14 @@ void FsmTask::run() {
            update.snapshot.state == FlightState::Safe)) {
         stats_.abortRezeroBarometer = true;
       }
+      if (isBooster && update.snapshot.state == FlightState::Launch &&
+          boosterGroundReferenceM && !boosterFlightStore_.save({*boosterGroundReferenceM, 0})) {
+        Serial.println("[RECOVERY] failed to save booster ground reference");
+      }
+      if (isBooster && update.snapshot.state == FlightState::Ground &&
+          boosterFlightStore_.record() && !boosterFlightStore_.clear()) {
+        Serial.println("[RECOVERY] failed to clear booster flight record after landing");
+      }
       Serial.printf("[FSM] %s -> %s (%s) at %lu ms\n",
                     update.snapshot.role == VehicleRole::Booster ? "B" : "S",
                     flightStateName(update.snapshot.state),
@@ -213,9 +244,16 @@ void FsmTask::run() {
       writeSeparationDiagnosticRow(Serial, update.snapshot);
     }
 
-    if (update.actuatorCommandValid &&
-        xQueueSend(channels_.actuator, &update.actuator, 0) != pdTRUE) {
-      // The command could not be delivered to the output task.
+    if (update.actuatorCommandValid) {
+      if (isBooster && update.actuator.channel == ActuatorChannel::Heater2 &&
+          update.actuator.enabled && boosterFlightStore_.record()) {
+        auto record = *boosterFlightStore_.record();
+        record.chuteRequested = 1;
+        if (!boosterFlightStore_.save(record)) Serial.println("[RECOVERY] failed to save CH2 request");
+      }
+      if (xQueueSend(channels_.actuator, &update.actuator, 0) != pdTRUE) {
+        // The command could not be delivered to the output task.
+      }
     }
     if (update.snapshot.state != FlightState::Init &&
         update.snapshot.state != FlightState::Safe &&

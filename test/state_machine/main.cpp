@@ -51,6 +51,7 @@ constexpr uint32_t kDtMs = 10;
 constexpr uint32_t kBoosterApogeeEarliestMs = 3500;
 constexpr uint32_t kBoosterApogeeTimeoutMs = 6200;
 constexpr uint32_t kBoosterApogeeDurationMs = 2000;
+constexpr uint32_t kBoosterSeparationDeadlineMs = 2500;
 constexpr uint32_t kSustainerApogeeEarliestMs = 2000;
 constexpr uint32_t kSustainerApogeeTimeoutMs = 9000;
 constexpr uint32_t kSustainerDeployDelayMs = 500;
@@ -99,9 +100,9 @@ struct Rig {
   }
 };
 
-void expectFired(const Recorder& r, ActuatorChannel primary, size_t first = 0) {
+void expectPulse(const Recorder& r, ActuatorChannel primary, size_t first) {
   // ARM on -> primary on -> primary off -> ARM off
-  assert(r.log.size() == first + 4);
+  assert(r.log.size() >= first + 4);
   const auto& arm = r.log[first];
   const auto& on = r.log[first + 1];
   const auto& off = r.log[first + 2];
@@ -113,7 +114,48 @@ void expectFired(const Recorder& r, ActuatorChannel primary, size_t first = 0) {
   assert(on.ms - arm.ms == FlightConfig::kHeaterArmSettleMs);
   assert(off.ms - on.ms == FlightConfig::kPyroPulseMs);
   assert(disarm.ms - off.ms == 2 * kDtMs);
+}
+
+void expectFired(const Recorder& r, ActuatorChannel primary, size_t first = 0) {
+  assert(r.log.size() == first + 4);
+  expectPulse(r, primary, first);
   assert(!r.armed());
+}
+
+void expectBoosterFired(const Recorder& r) {
+  expectPulse(r, ActuatorChannel::Heater1, 0);
+  expectFired(r, ActuatorChannel::Heater2, 4);
+  assert(r.log[3].ms < r.log[4].ms);
+}
+
+void confirmBoosterSeparation(Rig& rig, bool confirmDuringPulse = true) {
+  assert(rig.state() == FlightState::Separating);
+  rig.run(FlightConfig::kHeaterArmSettleMs + kDtMs);
+  assert(rig.state() == FlightState::Separating);
+  assert(rig.recorder.log.size() == 2);
+  assert(rig.recorder.log.back().channel == ActuatorChannel::Heater1);
+  const uint32_t channelOffMs = rig.recorder.log.back().ms + FlightConfig::kPyroPulseMs;
+  const uint32_t disarmMs = channelOffMs + 2 * kDtMs;
+  if (!confirmDuringPulse) {
+    rig.run(disarmMs - rig.nowMs);
+    expectFired(rig.recorder, ActuatorChannel::Heater1);
+    assert(rig.state() == FlightState::Separating);
+  }
+  rig.sample.separationDetected = true;
+  rig.sample.separationTimestampMs = rig.nowMs + kDtMs;
+  if (confirmDuringPulse) {
+    assert(rig.tick() == FlightState::Separating);
+    assert(!rig.machine.snapshot().sensor.barometerValid);
+    rig.sample.separationDetected = false;
+    rig.run(channelOffMs - rig.nowMs);
+    assert(rig.state() == FlightState::Separating);
+    assert(rig.recorder.armed());
+    rig.run(disarmMs - rig.nowMs);
+    assert(rig.state() == FlightState::Separating);
+    expectFired(rig.recorder, ActuatorChannel::Heater1);
+  }
+  assert(rig.tick() == FlightState::Coast);
+  assert(rig.machine.snapshot().reason == ReasonCode::SeparationDetected);
 }
 
 // 이륙 -> 연소 종료 -> 정점까지 올려 보낸 뒤 하강시킨다.
@@ -134,7 +176,9 @@ void flyToApogee(Rig& rig) {
   rig.run(FlightConfig::kBurnoutEarliestMs + 50);
   rig.sample.accelerationG = 0.2f;
   for (int i = 0; i < FlightConfig::kBurnoutSamples + 1; ++i) rig.tick();
-  if (boosting == FlightState::Ride) {
+  if (boosting == FlightState::Launch) {
+    confirmBoosterSeparation(rig);
+  } else {
     assert(rig.state() == FlightState::Ride);
     rig.sample.altitudeM = 45.0f;
     rig.sample.separationDetected = true;
@@ -173,23 +217,24 @@ void flyToApogee(Rig& rig) {
   assert(rig.state() == FlightState::Apogee);
 }
 
-void testBoosterSingleCharge() {
+void testBoosterDeploysCh2Once() {
   Rig rig(VehicleRole::Booster);
   flyToApogee(rig);
-
-  // 화약 시퀀스가 끝나면 Deploy 로 넘어간다.
-  rig.run(kBoosterApogeeDurationMs - kDtMs);
-  assert(rig.state() == FlightState::Apogee);
-  assert(!rig.recorder.armed());
-  rig.tick();
-  assert(rig.state() == FlightState::Deploy);
-  // 1단은 CH1 한 발로 분리와 낙하산을 같이 한다.
   expectFired(rig.recorder, ActuatorChannel::Heater1);
 
-  // 착지
+  // CH2 펄스가 완료된 뒤에도 남은 APOGEE 갱신에서는 다시 켜지지 않는다.
+  rig.run(kBoosterApogeeDurationMs - kDtMs);
+  assert(rig.state() == FlightState::Apogee);
+  expectBoosterFired(rig.recorder);
+  rig.tick();
+  assert(rig.state() == FlightState::Deploy);
+
+  // 하강 중과 착지 뒤에도 추가 출력이 없어야 한다.
   rig.sample.verticalVelocityMps = 0.0f;
   rig.run(FlightConfig::kLandingWindowMs + 200);
   assert(rig.state() == FlightState::Ground);
+  rig.run(FlightConfig::kGroundLogMs);
+  expectBoosterFired(rig.recorder);
 }
 
 void testSustainerChute() {
@@ -258,7 +303,7 @@ void testNoFalseLandingWithoutBarometer() {
   assert(rig.state() == FlightState::Deploy && "기압 없이 착지 오판");
 
   // 주 사출 명령의 정확히 40초 뒤에만 착지 타임아웃이 발생한다.
-  const uint32_t deadline = rig.recorder.log[1].ms + 40000;
+  const uint32_t deadline = rig.recorder.log[5].ms + 40000;
   rig.run(deadline - rig.nowMs - kDtMs);
   assert(rig.state() == FlightState::Deploy);
   rig.tick();
@@ -276,7 +321,7 @@ void testApogeeWithDeadImuMidFlight() {
   rig.run(FlightConfig::kBurnoutEarliestMs + 50);
   rig.sample.accelerationG = 0.2f;
   for (int i = 0; i < FlightConfig::kBurnoutSamples + 1; ++i) rig.tick();
-  assert(rig.state() == FlightState::Coast);
+  confirmBoosterSeparation(rig);
 
   // 여기서 IMU 가 죽는다. 기압은 계속 살아 있다.
   rig.sample.imuValid = false;
@@ -296,7 +341,7 @@ void testApogeeWithDeadImuMidFlight() {
   }
   assert(rig.state() == FlightState::Apogee);
   rig.finishBoosterApogee();
-  expectFired(rig.recorder, ActuatorChannel::Heater1);
+  expectBoosterFired(rig.recorder);
 }
 
 // 기압계가 죽어도 이륙 후 타임아웃으로 반드시 사출한다.
@@ -310,7 +355,7 @@ void testApogeeTimeoutFiresWithoutBarometer() {
   rig.run(FlightConfig::kBurnoutEarliestMs + 50);
   rig.sample.accelerationG = 0.2f;
   for (int i = 0; i < FlightConfig::kBurnoutSamples + 1; ++i) rig.tick();
-  assert(rig.state() == FlightState::Coast);
+  confirmBoosterSeparation(rig);
 
   rig.sample.barometerValid = false;
   rig.run(launchMs + kBoosterApogeeTimeoutMs - rig.nowMs - kDtMs);
@@ -319,7 +364,7 @@ void testApogeeTimeoutFiresWithoutBarometer() {
   assert(rig.state() == FlightState::Apogee);
   assert(rig.machine.snapshot().reason == ReasonCode::ApogeeTimeout);
   rig.finishBoosterApogee();
-  expectFired(rig.recorder, ActuatorChannel::Heater1);
+  expectBoosterFired(rig.recorder);
 }
 
 void testSustainerRecoveryTimeout(bool hardwareSeparation) {
@@ -650,39 +695,61 @@ void testSustainerSeparationDiagnostics(bool confirmAtDeadline) {
   }
 }
 
-// 낮은 고도에서 하강해도 기압 기반 정점 상태로 조기 전이하지 않는다.
-void testApogeeAltitudeGate() {
+void testBoosterCoastDetectsApogeeFromFreshSamples() {
   Rig rig(VehicleRole::Booster);
   rig.tick();
   rig.tick(ControlCommand::Arm);
+  rig.sample.altitudeM = 60.0f;
   rig.sample.accelerationG = 8.0f;
-  for (int i = 0; i < FlightConfig::kLaunchSamples + 1; ++i) rig.tick();
+  rig.run(FlightConfig::kLaunchSamples * kDtMs);
+  const uint32_t launchMs = rig.nowMs;
   rig.run(FlightConfig::kBurnoutEarliestMs + 50);
   rig.sample.accelerationG = 0.2f;
   for (int i = 0; i < FlightConfig::kBurnoutSamples + 1; ++i) rig.tick();
-  assert(rig.state() == FlightState::Coast);
+  confirmBoosterSeparation(rig);
 
-  // 5 m 까지만 올라갔다가 주저앉는다.
-  float altitude = 0.0f;
-  for (int i = 0; i < 100; ++i) {
-    altitude += 0.05f;
-    rig.sample.altitudeM = altitude;
-    rig.sample.verticalVelocityMps = 5.0f;
-    rig.tick();
-  }
+  rig.barometerFresh = false;
+  rig.sample.barometerValid = false;
+  rig.run(500);
+  assert(!rig.apogeePredictionM);
+  rig.sample.barometerValid = true;
+  rig.sample.barometerTimestampMs = rig.nowMs + kDtMs;
+  rig.sample.altitudeM = 20.0f;
+  rig.sample.verticalVelocityMps = 19.6133f;
+  assert(rig.tick() == FlightState::Coast);
+  assert(rig.machine.snapshot().maxAltitudeM == 20.0f);
+  assert(rig.apogeePredictionM && std::abs(*rig.apogeePredictionM - 39.6133f) < 0.001f);
+  rig.tick();
+  assert(!rig.apogeePredictionM);
+
+  // 판정 시각을 지났어도 그 전에 측정된 표본은 연속 판정에 포함되지 않는다.
+  const uint32_t detectionMs = launchMs + kBoosterApogeeEarliestMs;
+  rig.run(detectionMs - kDtMs - rig.nowMs);
+  rig.sample.barometerTimestampMs = detectionMs - kDtMs;
+  rig.sample.altitudeM = 16.0f;
   rig.sample.verticalVelocityMps = -3.0f;
-  for (int i = 0; i < 200; ++i) {
-    altitude -= 0.1f;
-    rig.sample.altitudeM = altitude;
-    rig.tick();
-  }
-  assert(rig.state() == FlightState::Coast);
-  expectFired(rig.recorder, ActuatorChannel::Heater1);
+  assert(rig.tick() == FlightState::Coast);
 
-  // 정점 타임아웃은 이미 완료된 출력을 반복하지 않는다.
-  rig.run(kBoosterApogeeTimeoutMs);
+  const auto nextBarometer = [&](float altitudeM) {
+    rig.run(50 - kDtMs);
+    assert(rig.state() == FlightState::Coast);
+    assert(!rig.apogeePredictionM);
+    rig.sample.barometerTimestampMs = rig.nowMs + kDtMs;
+    rig.sample.altitudeM = altitudeM;
+    return rig.tick();
+  };
+  for (int index = 1; index < FlightConfig::kApogeeSamples; ++index) {
+    assert(nextBarometer(16.0f) == FlightState::Coast);
+  }
+  assert(nextBarometer(17.0f) == FlightState::Coast);  // 정확히 3 m는 초기화한다.
+  for (int index = 1; index < FlightConfig::kApogeeSamples; ++index) {
+    assert(nextBarometer(16.0f) == FlightState::Coast);
+  }
+  assert(nextBarometer(16.0f) == FlightState::Apogee);
+  assert(rig.machine.snapshot().reason == ReasonCode::ApogeeDetected);
+
   rig.finishBoosterApogee();
-  expectFired(rig.recorder, ActuatorChannel::Heater1);
+  expectBoosterFired(rig.recorder);
 }
 
 // ARM 하지 않으면 어떤 가속도에도 이륙으로 넘어가지 않는다.
@@ -739,21 +806,54 @@ void testBoosterRecoveryTimeoutsWithoutSensors() {
   rig.sample.imuValid = false;
   rig.sample.barometerValid = false;
   rig.run(FlightConfig::kBurnoutTimeoutMs);
-  assert(rig.state() == FlightState::Coast);
+  assert(rig.state() == FlightState::Separating);
   assert(rig.machine.snapshot().reason == ReasonCode::BurnoutTimeout);
-  rig.run(3500);
-  assert(rig.recorder.log.size() == 2);
-  assert(rig.recorder.log[1].channel == ActuatorChannel::Heater1);
+  rig.run(launchMs + kBoosterSeparationDeadlineMs - rig.nowMs - kDtMs);
+  assert(rig.state() == FlightState::Separating);
+  assert(rig.tick() == FlightState::Recovery);
+  assert(rig.machine.snapshot().reason == ReasonCode::NoSeparation);
+  expectFired(rig.recorder, ActuatorChannel::Heater1);
 
   rig.run(launchMs + kBoosterApogeeTimeoutMs - rig.nowMs);
   assert(rig.state() == FlightState::Apogee);
   assert(rig.machine.snapshot().reason == ReasonCode::ApogeeTimeout);
   rig.finishBoosterApogee();
   assert(rig.state() == FlightState::Deploy);
-  expectFired(rig.recorder, ActuatorChannel::Heater1);
-  rig.run(rig.recorder.log[1].ms + 40000 - rig.nowMs);
+  expectBoosterFired(rig.recorder);
+  rig.run(rig.recorder.log[5].ms + 40000 - rig.nowMs);
   assert(rig.state() == FlightState::Ground);
   assert(rig.machine.snapshot().reason == ReasonCode::LandingTimeout);
+}
+
+void testBoosterRebootRecovery(bool chuteAlreadyRequested) {
+  Rig rig(VehicleRole::Booster);
+  rig.sample.barometerValid = false;
+  rig.sample.imuValid = false;
+  rig.sample.peripheralsReady = false;
+  assert(rig.tick() == FlightState::Init);
+
+  // A restored altitude must be usable even if other peripherals failed at boot.
+  rig.sample.initializationFailed = true;
+  rig.sample.barometerValid = true;
+  rig.sample.altitudeM = FlightConfig::kBoosterRestartRecoveryAltitudeM;
+  rig.sample.boosterBootCheck = chuteAlreadyRequested ? BoosterBootCheck::RecoveryChuteRequested
+                                                      : BoosterBootCheck::Recovery;
+  assert(rig.tick() == FlightState::Recovery);
+  assert(rig.machine.snapshot().reason == ReasonCode::RebootRecovery);
+  assert(rig.machine.snapshot().maxAltitudeM == rig.sample.altitudeM);
+  assert(rig.recorder.log.empty());
+
+  rig.run(kBoosterApogeeTimeoutMs - kDtMs);
+  assert(rig.state() == FlightState::Recovery);
+  assert(rig.recorder.log.empty());
+  assert(rig.tick() == FlightState::Apogee);
+  rig.finishBoosterApogee();
+  assert(rig.state() == FlightState::Deploy);
+  if (chuteAlreadyRequested) {
+    assert(rig.recorder.log.empty());
+  } else {
+    expectFired(rig.recorder, ActuatorChannel::Heater2);
+  }
 }
 
 void testInitWaitsForPeripheralsAndReportsFailure(VehicleRole role) {
@@ -788,59 +888,63 @@ void testFastDescentWarning(VehicleRole role) {
   assert(!rig.machine.snapshot().fastDescent);
 }
 
-void testBoosterCoastDeploymentTiming(bool detectBurnout) {
+void testBoosterSeparationTiming(bool detectBurnout) {
   Rig rig(VehicleRole::Booster);
   rig.tick();
   rig.tick(ControlCommand::Arm);
   rig.sample.accelerationG = 8.0f;
   rig.run(50);
   if (detectBurnout) rig.sample.accelerationG = 1.0f;
-  while (rig.state() != FlightState::Coast && rig.nowMs < 1500) rig.tick();
-  assert(rig.state() == FlightState::Coast);
+  while (rig.state() != FlightState::Separating && rig.nowMs < 1500) rig.tick();
+  assert(rig.state() == FlightState::Separating);
   assert(rig.machine.snapshot().reason == (detectBurnout
       ? ReasonCode::BurnoutDetected : ReasonCode::BurnoutTimeout));
-  const uint32_t coastMs = rig.nowMs;
-  const uint32_t requestMs = coastMs + (detectBurnout ? 1000 : 3500);
-  rig.run(requestMs - coastMs - FlightConfig::kHeaterArmSettleMs - kDtMs);
+  const uint32_t separatingMs = rig.nowMs;
   assert(rig.recorder.log.empty());
-  rig.run(FlightConfig::kHeaterArmSettleMs);
-  assert(rig.recorder.log.size() == 1);  // COMMON_ARM만 허용
-  rig.tick();
-  rig.run(100);
-  assert(rig.state() == FlightState::Coast);
-  assert(rig.recorder.log.size() == 2);
-  const Fired& primaryOn = rig.recorder.log[1];
+  confirmBoosterSeparation(rig, detectBurnout);
+  const Fired primaryOn = rig.recorder.log[1];
   assert(primaryOn.channel == ActuatorChannel::Heater1 && primaryOn.enabled);
-  assert(primaryOn.ms == requestMs);
-  assert(primaryOn.ms - coastMs <= 4000);
+  assert(primaryOn.ms == separatingMs + FlightConfig::kHeaterArmSettleMs + kDtMs);
+  assert(rig.machine.snapshot().sensor.barometerValid == detectBurnout);
 
   rig.sample.altitudeM = 100.0f;
-  rig.tick();
+  if (!detectBurnout) {
+    rig.run(490);
+    assert(!rig.machine.snapshot().sensor.barometerValid);
+  }
+  rig.run(50);
+  assert(rig.machine.snapshot().sensor.barometerValid);
   rig.sample.altitudeM = 90.0f;
   rig.sample.verticalVelocityMps = -5.0f;
-  while (rig.state() == FlightState::Coast && rig.nowMs < requestMs + 3000) rig.tick();
+  while (rig.state() == FlightState::Coast && rig.nowMs < 6500) rig.tick();
   assert(rig.state() == FlightState::Apogee);
-  if (!detectBurnout) assert(rig.recorder.armed());  // 정점까지 시퀀스가 이어진다.
+  const uint32_t apogeeMs = rig.nowMs;
+  expectFired(rig.recorder, ActuatorChannel::Heater1);
   rig.finishBoosterApogee();
   assert(rig.state() == FlightState::Deploy);
-  expectFired(rig.recorder, ActuatorChannel::Heater1);
+  expectBoosterFired(rig.recorder);
+  assert(rig.recorder.log[5].ms == apogeeMs + FlightConfig::kHeaterArmSettleMs + kDtMs);
 }
 
 }  // namespace
 
 int main() {
+  static_assert(!FlightConfig::boosterRestartRecoveryNeeded(19.99f));
+  static_assert(FlightConfig::boosterRestartRecoveryNeeded(20.0f));
   testNoLaunchWhileSafe();
   for (auto role : {VehicleRole::Booster, VehicleRole::Sustainer}) {
     testInitWaitsForPeripheralsAndReportsFailure(role);
     testFastDescentWarning(role);
   }
-  testBoosterCoastDeploymentTiming(true);
-  testBoosterCoastDeploymentTiming(false);
+  testBoosterSeparationTiming(true);
+  testBoosterSeparationTiming(false);
   testDisarm();
   testBoosterDisarmsOnSensorFailure(true);
   testBoosterDisarmsOnSensorFailure(false);
   testBoosterRecoveryTimeoutsWithoutSensors();
-  testBoosterSingleCharge();
+  testBoosterRebootRecovery(false);
+  testBoosterRebootRecovery(true);
+  testBoosterDeploysCh2Once();
   testSustainerChute();
   testSustainerLandingNeedsFreshStableAltitude();
   testApogeeTimeoutFiresWithoutBarometer();
@@ -852,7 +956,7 @@ int main() {
   testSustainerSeparationDiagnostics(true);
   testNoFalseLandingWithoutBarometer();
   testApogeeWithDeadImuMidFlight();
-  testApogeeAltitudeGate();
+  testBoosterCoastDetectsApogeeFromFreshSamples();
   std::printf("state-machine tests passed\n");
   return 0;
 }

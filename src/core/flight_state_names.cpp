@@ -45,6 +45,7 @@ const char* reasonCodeName(ReasonCode reason) {
     case ReasonCode::ImuInvalid: return "IMU_INVALID";
     case ReasonCode::BarometerInvalid: return "BAROMETER_INVALID";
     case ReasonCode::SeparationWindowExpired: return "SEP_WINDOW_EXPIRED";
+    case ReasonCode::RebootRecovery: return "REBOOT_RECOVERY";
   }
   return "UNKNOWN";
 }
