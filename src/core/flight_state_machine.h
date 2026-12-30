@@ -5,7 +5,7 @@
 #include "flight_types.h"
 
 // 1단 화약 한 발로 단 분리와 1단 낙하산을 동시에 처리하는 구성의 상태머신.
-// 2단 자체 점화는 없다.
+//
 //
 //   1단: Init -> Safe -> Armed -> Launch -> Coast -> Apogee -> Deploy -> Ground
 //   2단: Init -> Safe -> Armed -> Ride -> Separated -> Igniting -> Boost -> Apogee -> Deploy -> Ground
@@ -27,6 +27,7 @@ class FlightStateMachine {
                      ControlCommand command);
   void runBoosterDeploySequence(StateMachineUpdate& update, uint32_t now);
   void recordSustainerSeparation(StateMachineUpdate& update, const SensorSample& sample);
+  bool sustainerIgnitionBarometerLocked(uint32_t barometerMs) const;
   static bool elapsed(uint32_t now, uint32_t start, uint32_t duration);
   static bool confirmed(bool condition, uint8_t& count, uint8_t required);
   void transition(StateMachineUpdate& update, FlightState next,
@@ -72,6 +73,7 @@ class FlightStateMachine {
     float altitudeM;
   };
   std::optional<BarometerAltitude> sustainerRideAltitude_;
+  std::optional<BarometerAltitude> sustainerPreIgnitionAltitude_;
   std::optional<SustainerSeparationDiagnostic> sustainerSeparation_;
   std::optional<uint32_t> sustainerBarometerResumeMs_;
   uint32_t sustainerIgnitingStartMs_ = 0;
@@ -86,4 +88,13 @@ class FlightStateMachine {
   uint32_t landingWindowStartMs_ = 0;
   float landingMinAltitudeM_ = 0.0f;
   float landingMaxAltitudeM_ = 0.0f;
+
+
+  bool sustainerIgnitionDetected_ = false;
+  bool sustainerIgnitionPermanentlyInhibited_ = false;
+
+
+  std::optional<uint32_t> sustainerBurnoutStartMs_;
+  std::optional<uint32_t> sustainerLastBurnoutImuMs_;
+  std::optional<uint32_t> sustainerLastDescentBarometerMs_;
 };

@@ -39,7 +39,7 @@ class FlightControllerApp {
   FsmTask fsmTask_{kBuildRole, channels_, stats_};
   StageLinkTask stageLinkTask_{channels_, stats_};
   ActuatorTask actuatorTask_{channels_, actuatorOutput_};
-  FlightLogTask flightLogTask_{channels_, stats_};
+  FlightLogTask flightLogTask_{kBuildRole, channels_, stats_};
   TelemetryTask telemetryTask_{kBuildRole, channels_, stats_};
   CommandTask commandTask_{channels_};
   BuzzerTask buzzerTask_{stats_};

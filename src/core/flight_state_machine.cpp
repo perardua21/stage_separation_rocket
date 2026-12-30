@@ -21,10 +21,12 @@ StateMachineUpdate FlightStateMachine::step(const SensorSample& sample,
                                             ControlCommand command) {
   lastSample_ = sample;
   StateMachineUpdate update;
-  const bool barometerLocked = state_ == FlightState::Separated ||
+  const bool separationBarometerLocked = state_ == FlightState::Separated ||
       (sustainerBarometerResumeMs_ &&
        sample.barometerTimestampMs - *sustainerBarometerResumeMs_ >= 0x80000000u);
-  if (barometerLocked) lastSample_.barometerValid = false;
+  if (separationBarometerLocked || sustainerIgnitionBarometerLocked(sample.barometerTimestampMs)) {
+    lastSample_.barometerValid = false;
+  }
 
   // 분리는 한 번 감지하면 연결 상태와 관계없이 유지한다.
   if (sample.separationDetected ||
@@ -41,17 +43,28 @@ StateMachineUpdate FlightStateMachine::step(const SensorSample& sample,
     stepSustainer(update, lastSample_, command);
   }
 
-  if (barometerLocked || state_ == FlightState::Separated) {
+  if (separationBarometerLocked || state_ == FlightState::Separated) {
     // Report the frozen altitude separately from the validity of a live sample.
     const bool altitudeValid = sustainerSeparation_->altitudeValid;
     lastSample_.altitudeM = sustainerSeparation_->preSeparationAltitudeM;
     lastSample_.verticalVelocityMps = 0.0f;
     lastSample_.barometerTimestampMs = altitudeValid ? sustainerRideAltitude_->timestampMs : 0;
     lastSample_.barometerValid = false;
+  } else if (sustainerIgnitionBarometerLocked(sample.barometerTimestampMs)) {
+    const auto& frozenAltitude = sustainerPreIgnitionAltitude_
+        ? sustainerPreIgnitionAltitude_ : sustainerRideAltitude_;
+    lastSample_.altitudeM = frozenAltitude ? frozenAltitude->altitudeM : 0.0f;
+    lastSample_.barometerTimestampMs = frozenAltitude ? frozenAltitude->timestampMs : 0;
+    lastSample_.verticalVelocityMps = 0.0f;
+    lastSample_.barometerValid = false;
   }
 
   update.snapshot = snapshot();
   update.snapshot.separationDiagnosticValid = update.reportSeparationDiagnostic;
+  if (update.predictedApogeeM) {
+    update.snapshot.apogeePredictionValid = true;
+    update.snapshot.predictedApogeeM = *update.predictedApogeeM;
+  }
   return update;
 }
 
@@ -78,6 +91,16 @@ void FlightStateMachine::transition(StateMachineUpdate& update,
     coastMs_ = nowMs;
     coastReason_ = reason;
     advanceDeployStep(DeployStep::BeforeArm, nowMs);
+  }
+
+  if (next == FlightState::Igniting) {
+    sustainerIgnitionDetected_ = false;
+    sustainerPreIgnitionAltitude_.reset();
+    advanceDeployStep(DeployStep::BeforeArm, nowMs);
+  }
+  if (role_ == VehicleRole::Sustainer &&
+      (next == FlightState::Boost || next == FlightState::Recovery)) {
+    sustainerIgnitionPermanentlyInhibited_ = true;
   }
   if (next == FlightState::Apogee) {
     apogeeMs_ = nowMs;
@@ -130,6 +153,9 @@ void FlightStateMachine::updateLanding(StateMachineUpdate& update,
 void FlightStateMachine::commandActuator(StateMachineUpdate& update,
                                          ActuatorChannel channel, bool enabled,
                                          uint32_t nowMs) {
+  if (sustainerIgnitionPermanentlyInhibited_ && channel == ActuatorChannel::Heater1 && enabled) {
+    return;
+  }
   update.actuatorCommandValid = true;
   update.actuator = {nowMs, channel, enabled};
 }
@@ -190,6 +216,8 @@ FlightSnapshot FlightStateMachine::snapshot() const {
   result.reason = reason_;
   result.sensor = lastSample_;
   result.maxAltitudeM = maxAltitudeM_;
+  result.ignitionPermanentlyInhibited = role_ == VehicleRole::Booster ||
+      sustainerIgnitionPermanentlyInhibited_;
   result.separationSeen = separationSeen_;
   result.heaterArmed = heaterArmed_;
   result.fastDescent = fastDescent_;

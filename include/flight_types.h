@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 
+#include <optional>
+
 enum class VehicleRole : uint8_t { Booster = 0, Sustainer = 1 };
 
 // 현재 구성에서 실제로 사용하는 흐름
@@ -133,7 +135,7 @@ struct FlightSnapshot {
   ReasonCode reason = ReasonCode::None;
   SensorSample sensor{};
   float maxAltitudeM = 0.0f;
-  bool ignitionPermanentlyInhibited = true;  // 2단 점화 미사용. 항상 true
+  bool ignitionPermanentlyInhibited = true;
   bool separationSeen = false;
   bool heaterArmed = false;
   bool fastDescent = false;
@@ -142,6 +144,8 @@ struct FlightSnapshot {
   uint32_t sustainerIgnitionMs = 0;
   bool separationDiagnosticValid = false;
   SustainerSeparationDiagnostic separationDiagnostic{};
+  bool apogeePredictionValid = false;
+  float predictedApogeeM = 0.0f;
 };
 
 struct StateMachineUpdate {
@@ -150,6 +154,7 @@ struct StateMachineUpdate {
   bool reportSeparationDiagnostic = false;
   bool actuatorCommandValid = false;
   ActuatorCommand actuator{};
+  std::optional<float> predictedApogeeM;
 };
 
 const char* flightStateName(FlightState state);

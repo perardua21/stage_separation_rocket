@@ -154,7 +154,7 @@ void FsmTask::run() {
       sample.barometerValid = sample.barometerValid &&
           !isForwardStale(now, lastBarometerMs, kBarometerStaleMs);
     }
-    if ((isBooster || watchSustainerRecovery) &&
+    if ((isBooster || watchSustainerRecovery || state == FlightState::Ground) &&
         sample.timestampMs - lastStepMs >= 0x80000000u) {
       // 타이머 갱신 뒤 지연된 센서 메시지가 들어와도 FSM 시각은 역행하지 않는다.
       sample.timestampMs = lastStepMs;

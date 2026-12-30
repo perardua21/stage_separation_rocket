@@ -1,5 +1,6 @@
 #include "core/flight_state_machine.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "flight_config.h"
@@ -14,20 +15,35 @@ constexpr float kSustainerFastDescentMps = 15.0f;
 constexpr uint32_t kSustainerFastDescentConfirmMs = 1000;
 constexpr uint32_t kSeparationDiagnosticMinMs = 500;
 constexpr uint32_t kSeparationDiagnosticMaxMs = 1500;
-constexpr uint32_t kPreSeparationBarometerMaxAgeMs = 250;
+constexpr uint32_t kSustainerBarometerMaxAgeMs = 250;
 constexpr float kSeparationDiagnosticTiltDeg = 20.0f;
 constexpr float kSeparationDiagnosticVelocityMps = 30.0f;
 constexpr float kSeparationDiagnosticAltitudeM = 45.0f;
-constexpr uint32_t kSustainerIgnitionObserveMs = 1000;
+constexpr uint32_t kSustainerIgnitionObserveMs = 1500;
 constexpr float kSustainerIgnitionAccelerationG = 3.0f;
 constexpr uint32_t kSustainerIgnitionHoldMs = 50;
+constexpr uint32_t kSustainerIgnitionBarometerLockoutMs = 500;
 constexpr uint32_t kSustainerImuMaxGapMs = 25;  // IMU 태스크 주기 10 ms
+
+constexpr float kSustainerBoostBurnoutG = 2.0f;
+constexpr uint32_t kSustainerBoostBurnoutHoldMs = 50;
+constexpr uint32_t kSustainerBoostEarliestMs = 1000;
+constexpr uint32_t kSustainerBoostTimeoutMs = 2200;
+constexpr uint32_t kSustainerApogeeEarliestFromIgnitionMs = 6000;
+constexpr uint32_t kSustainerApogeeTimeoutFromIgnitionMs = 12000;
+constexpr float kGravityMps2 = 9.80665f;
 
 bool hasSustainerIgnitionAcceleration(const SensorSample& sample) {
   return sample.imuValid && std::isfinite(sample.accelerationG) &&
       sample.accelerationG >= kSustainerIgnitionAccelerationG;
 }
 }  // namespace
+
+bool FlightStateMachine::sustainerIgnitionBarometerLocked(uint32_t barometerMs) const {
+  // 검사 시각이 아닌 기압 샘플의 측정 시각으로 재개 여부를 판단한다.
+  const uint32_t resumeMs = sustainerIgnitionMs_ + kSustainerIgnitionBarometerLockoutMs;
+  return sustainerIgnitionDetected_ && barometerMs - resumeMs >= 0x80000000u;
+}
 
 void FlightStateMachine::recordSustainerSeparation(StateMachineUpdate& update,
                                                    const SensorSample& sample) {
@@ -82,7 +98,7 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
           separationMs - launchMs_ < 0x80000000u && now - separationMs < 0x80000000u;
       const uint32_t altitudeCutoffMs = separated ? separationMs : now;
       const bool recentAltitude = sample.barometerValid && std::isfinite(sample.altitudeM) &&
-          altitudeCutoffMs - sample.barometerTimestampMs <= kPreSeparationBarometerMaxAgeMs;
+          altitudeCutoffMs - sample.barometerTimestampMs <= kSustainerBarometerMaxAgeMs;
       if (!separated || recentAltitude) trackPeakAltitude(sample);
       if (elapsed(now, launchMs_, kSustainerApogeeTimeoutFromLaunchMs)) {
         transition(update, FlightState::Apogee, ReasonCode::ApogeeTimeout, now);
@@ -96,7 +112,7 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
       auto& diagnostic = sustainerSeparation_.emplace();
       diagnostic.separationMs = separationMs;
       if (sustainerRideAltitude_ &&
-          separationMs - sustainerRideAltitude_->timestampMs <= kPreSeparationBarometerMaxAgeMs) {
+          separationMs - sustainerRideAltitude_->timestampMs <= kSustainerBarometerMaxAgeMs) {
         diagnostic.altitudeValid = true;
         diagnostic.preSeparationAltitudeM = sustainerRideAltitude_->altitudeM;
         diagnostic.altitudeOk = diagnostic.preSeparationAltitudeM >= kSeparationDiagnosticAltitudeM;
@@ -109,8 +125,9 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
     case FlightState::Separated: {
       recordSustainerSeparation(update, sample);
       const auto& diagnostic = *sustainerSeparation_;
-      const bool canObserveIgnition = diagnostic.withinWindow && diagnostic.afterMinDelay &&
-          diagnostic.tiltOk && diagnostic.velocityOk && diagnostic.altitudeOk;
+      const bool canObserveIgnition = !sustainerIgnitionPermanentlyInhibited_ &&
+          diagnostic.withinWindow && diagnostic.afterMinDelay && diagnostic.tiltOk &&
+          diagnostic.velocityOk && diagnostic.altitudeOk;
       if (sample.imuValid && std::isfinite(sample.tiltDeg) &&
           sample.tiltDeg >= kSeparationDiagnosticTiltDeg) {
         transition(update, FlightState::Recovery, ReasonCode::Tilt, now);
@@ -130,22 +147,29 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
       } else if (elapsed(now, launchMs_, kSustainerApogeeTimeoutFromLaunchMs)) {
         transition(update, FlightState::Apogee, ReasonCode::ApogeeTimeout, now);
       } else if (canObserveIgnition) {
+        // if (sample.imuTimestampMs == now && hasSustainerIgnitionAcceleration(sample)) {
+        //   sustainerAccelStartMs_ = now;
+        //   sustainerLastAccelMs_ = now;
+        // }
         sustainerIgnitingStartMs_ = now;
-        if (sample.imuTimestampMs == now && hasSustainerIgnitionAcceleration(sample)) {
-          sustainerAccelStartMs_ = now;
-          sustainerLastAccelMs_ = now;
-        }
+        sustainerAccelStartMs_.reset();
+        sustainerLastAccelMs_.reset();
+
         transition(update, FlightState::Igniting, ReasonCode::None, now);
       }
       break;
     }
 
     case FlightState::Igniting: {
-      trackPeakAltitude(sample);
       if (elapsed(now, launchMs_, kSustainerApogeeTimeoutFromLaunchMs)) {
         transition(update, FlightState::Apogee, ReasonCode::ApogeeTimeout, now);
         break;
       }
+
+      if (deployStep_ != DeployStep::Complete) {
+        runDeploySequence(update, now, ActuatorChannel::Heater1, 0);
+      }
+
       const uint32_t observeMs = now - sustainerIgnitingStartMs_;
       const uint32_t imuMs = sample.imuTimestampMs;
       if (!hasSustainerIgnitionAcceleration(sample) || now - imuMs > kSustainerImuMaxGapMs) {
@@ -158,20 +182,104 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
           sustainerAccelStartMs_ = imuMs;
         }
         sustainerLastAccelMs_ = imuMs;
-        if (elapsed(imuMs, *sustainerAccelStartMs_, kSustainerIgnitionHoldMs)) {
-          sustainerIgnitionMs_ = now;
-          transition(update, FlightState::Boost, ReasonCode::IgnitionDetected, now);
-          break;
+        if (!sustainerIgnitionDetected_ && elapsed(imuMs, *sustainerAccelStartMs_, kSustainerIgnitionHoldMs)) {
+            sustainerIgnitionMs_ = now;
+            sustainerIgnitionDetected_ = true;
         }
       }
-      if (observeMs >= kSustainerIgnitionObserveMs) {
+      if (sample.barometerValid && std::isfinite(sample.altitudeM) &&
+          !sustainerIgnitionBarometerLocked(sample.barometerTimestampMs)) {
+        if (!sustainerIgnitionDetected_) {
+          sustainerPreIgnitionAltitude_ = {sample.barometerTimestampMs, sample.altitudeM};
+        }
+        trackPeakAltitude(sample);
+      }
+      if (sustainerIgnitionDetected_ && deployStep_ == DeployStep::Complete) {
+        transition(update, FlightState::Boost, ReasonCode::IgnitionDetected, now);
+      } else if (!sustainerIgnitionDetected_ && observeMs >= kSustainerIgnitionObserveMs &&
+                 deployStep_ == DeployStep::Complete) {
         transition(update, FlightState::Recovery, ReasonCode::NoIgnition, now);
       }
       break;
     }
 
-    case FlightState::Boost:
-    case FlightState::Coast:
+    case FlightState::Boost: {
+      trackPeakAltitude(sample);
+      if (elapsed(now, sustainerIgnitionMs_, kSustainerBoostTimeoutMs)) {
+        transition(update, FlightState::Coast, ReasonCode::BoostTimeout, now);
+        break;
+      }
+
+      const uint32_t imuMs = sample.imuTimestampMs;
+      if (!sample.imuValid || !std::isfinite(sample.accelerationG) ||
+          sample.accelerationG > kSustainerBoostBurnoutG ||
+          now - imuMs > kSustainerImuMaxGapMs) {
+        sustainerBurnoutStartMs_.reset();
+        sustainerLastBurnoutImuMs_.reset();
+        break;
+      }
+
+      if (sustainerLastBurnoutImuMs_) {
+        const uint32_t gapMs = imuMs - *sustainerLastBurnoutImuMs_;
+        if (gapMs == 0 || gapMs >= 0x80000000u) break;
+        if (gapMs > kSustainerImuMaxGapMs) sustainerBurnoutStartMs_.reset();
+      }
+      if (!sustainerBurnoutStartMs_) sustainerBurnoutStartMs_ = imuMs;
+      sustainerLastBurnoutImuMs_ = imuMs;
+
+      if (elapsed(now, sustainerIgnitionMs_, kSustainerBoostEarliestMs) &&
+          elapsed(imuMs, *sustainerBurnoutStartMs_, kSustainerBoostBurnoutHoldMs)) {
+        transition(update, FlightState::Coast, ReasonCode::BoostBurnout, now);
+      }
+      break;
+    }
+    case FlightState::Coast: {
+      if (elapsed(now, sustainerIgnitionMs_, kSustainerApogeeTimeoutFromIgnitionMs)) {
+        transition(update, FlightState::Apogee, ReasonCode::ApogeeTimeout, now);
+        break;
+      }
+
+      if (!sample.barometerValid || !std::isfinite(sample.altitudeM)) {
+        apogeeCount_ = 0;
+        break;
+      }
+      const uint32_t barometerMs = sample.barometerTimestampMs;
+      const uint32_t ageMs = now - barometerMs;
+      // 기압 메시지의 시각이 현재 IMU 갱신 시각보다 앞서면 다음 갱신에서 평가한다.
+      if (ageMs >= 0x80000000u) break;
+      if (ageMs > kSustainerBarometerMaxAgeMs) {
+        apogeeCount_ = 0;
+        break;
+      }
+      if (lastApogeeBarometerMs_) {
+        const uint32_t gapMs = barometerMs - *lastApogeeBarometerMs_;
+        if (gapMs == 0 || gapMs >= 0x80000000u) break;
+        if (gapMs > kSustainerBarometerMaxAgeMs) apogeeCount_ = 0;
+      }
+      lastApogeeBarometerMs_ = barometerMs;
+      trackPeakAltitude(sample);
+
+      const bool velocityValid = std::isfinite(sample.verticalVelocityMps);
+      if (confirmed(elapsed(barometerMs, sustainerIgnitionMs_,
+                            kSustainerApogeeEarliestFromIgnitionMs) &&
+                        sample.altitudeM < maxAltitudeM_ - FlightConfig::kApogeeDropM &&
+                        velocityValid &&
+                        sample.verticalVelocityMps <= 0.0f,
+                    apogeeCount_, FlightConfig::kApogeeSamples)) {
+        transition(update, FlightState::Apogee, ReasonCode::ApogeeDetected, now);
+        break;
+      }
+
+      if (velocityValid) {
+        // 공기저항을 제외한 관성 상승 거리. 하강 중에는 추가 상승 거리가 0이다.
+        const float ascentMps = std::max(0.0f, sample.verticalVelocityMps);
+        const float predictedApogeeM =
+            sample.altitudeM + ascentMps * ascentMps / (2.0f * kGravityMps2);
+        if (std::isfinite(predictedApogeeM)) update.predictedApogeeM = predictedApogeeM;
+      }
+      break;
+    }
+
     case FlightState::Recovery:
       trackPeakAltitude(sample);
       if (elapsed(now, launchMs_, kSustainerApogeeTimeoutFromLaunchMs)) {
@@ -204,21 +312,52 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
       }
       break;
 
-    case FlightState::Deploy:
-      if (sample.barometerValid &&
+    case FlightState::Deploy: {
+      if (elapsed(now, apogeeMs_, kSustainerLandingTimeoutMs)) {
+        transition(update, FlightState::Ground, ReasonCode::LandingTimeout, now);
+        break;
+      }
+
+      const uint32_t barometerMs = sample.barometerTimestampMs;
+      const uint32_t ageMs = now - barometerMs;
+      if (!sample.barometerValid || !std::isfinite(sample.altitudeM) ||
+          (ageMs > kSustainerBarometerMaxAgeMs && ageMs < 0x80000000u)) {
+        sustainerLastDescentBarometerMs_.reset();
+        fastDescentStartMs_.reset();
+        fastDescent_ = false;
+        break;
+      }
+      if (ageMs >= 0x80000000u) break;
+
+      const uint32_t gapMs =
+          barometerMs - sustainerLastDescentBarometerMs_.value_or(barometerMs);
+      if (sustainerLastDescentBarometerMs_ && (gapMs == 0 || gapMs >= 0x80000000u)) break;
+      if (!sustainerLastDescentBarometerMs_ || gapMs > kSustainerBarometerMaxAgeMs) {
+        landingWindowStartMs_ = barometerMs;
+        landingMinAltitudeM_ = landingMaxAltitudeM_ = sample.altitudeM;
+        fastDescentStartMs_.reset();
+        fastDescent_ = false;
+      }
+      sustainerLastDescentBarometerMs_ = barometerMs;
+
+      if (std::isfinite(sample.verticalVelocityMps) &&
           sample.verticalVelocityMps < -kSustainerFastDescentMps) {
-        if (!fastDescentStartMs_) fastDescentStartMs_ = sample.barometerTimestampMs;
-        fastDescent_ = elapsed(sample.barometerTimestampMs, *fastDescentStartMs_,
-                               kSustainerFastDescentConfirmMs);
+        if (!fastDescentStartMs_) fastDescentStartMs_ = barometerMs;
+        fastDescent_ = elapsed(barometerMs, *fastDescentStartMs_, kSustainerFastDescentConfirmMs);
       } else {
         fastDescentStartMs_.reset();
         fastDescent_ = false;
       }
-      updateLanding(update, sample,
-                    elapsed(now, primaryDeployMs_, kSustainerLandingTimeoutMs));
+      SensorSample landingSample = sample;
+      landingSample.timestampMs = barometerMs;
+      updateLanding(update, landingSample, false);
       break;
+    }
 
     case FlightState::Ground:
+      // 로깅 종료, LoRa 비콘과 부저는 각 태스크에서 처리한다.
+      break;
+
     case FlightState::Fault:
       break;
 

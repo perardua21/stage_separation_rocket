@@ -1,5 +1,8 @@
 #include <cassert>
+#include <cmath>
 #include <cstdio>
+#include <limits>
+#include <optional>
 #include <vector>
 
 #include "core/flight_state_machine.h"
@@ -61,6 +64,7 @@ struct Rig {
   bool imuFresh = true;
   bool barometerFresh = true;
   bool separationDiagnosticReported = false;
+  std::optional<float> apogeePredictionM;
 
   explicit Rig(VehicleRole role) : machine(role) {
     sample.imuValid = true;
@@ -75,6 +79,10 @@ struct Rig {
     if (barometerFresh && nowMs % 50 == 0) sample.barometerTimestampMs = nowMs;
     StateMachineUpdate update = machine.step(sample, command);
     separationDiagnosticReported = update.snapshot.separationDiagnosticValid;
+    apogeePredictionM.reset();
+    if (update.snapshot.apogeePredictionValid) {
+      apogeePredictionM = update.snapshot.predictedApogeeM;
+    }
     if (update.actuatorCommandValid) recorder.apply(update.actuator);
     return update.snapshot.state;
   }
@@ -91,16 +99,20 @@ struct Rig {
   }
 };
 
-void expectFired(const Recorder& r, ActuatorChannel primary) {
+void expectFired(const Recorder& r, ActuatorChannel primary, size_t first = 0) {
   // ARM on -> primary on -> primary off -> ARM off
-  assert(r.log.size() == 4);
-  assert(r.log[0].channel == ActuatorChannel::CommonArm && r.log[0].enabled);
-  assert(r.log[1].channel == primary && r.log[1].enabled);
-  assert(r.log[2].channel == primary && !r.log[2].enabled);
-  assert(r.log[3].channel == ActuatorChannel::CommonArm && !r.log[3].enabled);
-  assert(r.log[1].ms - r.log[0].ms == FlightConfig::kHeaterArmSettleMs);
-  assert(r.log[2].ms - r.log[1].ms == FlightConfig::kPyroPulseMs);
-  assert(r.log[3].ms - r.log[2].ms == 2 * kDtMs);
+  assert(r.log.size() == first + 4);
+  const auto& arm = r.log[first];
+  const auto& on = r.log[first + 1];
+  const auto& off = r.log[first + 2];
+  const auto& disarm = r.log[first + 3];
+  assert(arm.channel == ActuatorChannel::CommonArm && arm.enabled);
+  assert(on.channel == primary && on.enabled);
+  assert(off.channel == primary && !off.enabled);
+  assert(disarm.channel == ActuatorChannel::CommonArm && !disarm.enabled);
+  assert(on.ms - arm.ms == FlightConfig::kHeaterArmSettleMs);
+  assert(off.ms - on.ms == FlightConfig::kPyroPulseMs);
+  assert(disarm.ms - off.ms == 2 * kDtMs);
   assert(!r.armed());
 }
 
@@ -197,12 +209,40 @@ void testSustainerChute() {
          kSustainerDeployDelayMs);
 
   rig.sample.barometerValid = false;
-  const uint32_t deadline = rig.recorder.log[1].ms + 140000;
+  const uint32_t deadline = apogeeMs + 140000;
   rig.run(deadline - rig.nowMs - kDtMs);
   assert(rig.state() == FlightState::Deploy);
   rig.tick();
   assert(rig.state() == FlightState::Ground);
   assert(rig.machine.snapshot().reason == ReasonCode::LandingTimeout);
+}
+
+void testSustainerLandingNeedsFreshStableAltitude() {
+  Rig rig(VehicleRole::Sustainer);
+  flyToApogee(rig);
+  rig.run(kSustainerApogeeDurationMs);
+  assert(rig.state() == FlightState::Deploy);
+
+  rig.sample.altitudeM = 0.0f;
+  rig.sample.verticalVelocityMps = 0.0f;
+  rig.barometerFresh = false;
+  rig.run(FlightConfig::kLandingWindowMs + 100);
+  assert(rig.state() == FlightState::Deploy);
+
+  rig.barometerFresh = true;
+  rig.run(50);
+  const uint32_t firstFreshBarometerMs = rig.sample.barometerTimestampMs;
+  rig.sample.altitudeM = 2.0f;
+  rig.run(50);
+  rig.sample.altitudeM = 0.0f;
+  rig.run(firstFreshBarometerMs + FlightConfig::kLandingWindowMs - rig.nowMs);
+  assert(rig.state() == FlightState::Deploy);
+
+  rig.run(FlightConfig::kLandingWindowMs - kDtMs);
+  assert(rig.state() == FlightState::Deploy);
+  assert(rig.tick() == FlightState::Ground);
+  assert(rig.machine.snapshot().reason == ReasonCode::Landed);
+  assert(rig.tick(ControlCommand::Arm) == FlightState::Ground);
 }
 
 // 기압계가 죽으면 고도 변화량이 0 으로 보인다. 그걸 "착지"로 오판해서는
@@ -314,6 +354,13 @@ void testSustainerRecoveryTimeout(bool hardwareSeparation) {
   rig.tick();
   assert(rig.state() == FlightState::Apogee);
   assert(rig.machine.snapshot().reason == ReasonCode::ApogeeTimeout);
+  if (hardwareSeparation) {
+    assert(rig.machine.snapshot().ignitionPermanentlyInhibited);
+    rig.run(kSustainerApogeeDurationMs);
+    assert(rig.state() == FlightState::Deploy);
+    assert(rig.machine.snapshot().ignitionPermanentlyInhibited);
+    expectFired(rig.recorder, ActuatorChannel::Heater2);
+  }
 }
 
 void testSustainerSeparationTransition() {
@@ -364,11 +411,14 @@ void testSustainerSeparationTransition() {
     rig.sample.integratedVelocityMps = test.velocityMps;
     assert(rig.tick() == test.expected);
     assert(rig.machine.snapshot().reason == test.reason);
+    assert(rig.machine.snapshot().ignitionPermanentlyInhibited ==
+           (test.expected == FlightState::Recovery));
     if (test.expected == FlightState::Recovery) {
       rig.sample.tiltDeg = 19.0f;
       rig.sample.integratedVelocityMps = 31.0f;
       assert(rig.tick() == FlightState::Recovery);
       assert(rig.machine.snapshot().reason == test.reason);
+      assert(rig.machine.snapshot().ignitionPermanentlyInhibited);
     }
     assert(rig.recorder.log.empty());
   }
@@ -423,6 +473,7 @@ void testSustainerBarometerLockout() {
     const auto exit = rig.machine.snapshot();
     assert(exit.reason == test.reason);
     assert(!exit.sensor.barometerValid);
+    const uint32_t separationExitMs = rig.nowMs;
 
     rig.barometerFresh = false;
     assert(rig.tick() == test.expected);
@@ -436,7 +487,50 @@ void testSustainerBarometerLockout() {
     assert(resumed.state == test.expected);
     assert(resumed.sensor.barometerValid && resumed.sensor.altitudeM == 50.0f);
     assert(resumed.maxAltitudeM == 50.0f);
-    assert(rig.recorder.log.empty());
+    if (test.expected == FlightState::Recovery) {
+      assert(rig.recorder.log.empty());
+      continue;
+    }
+    // 기압이 재개되기 전에 점화 시퀀스는 공통 전원을 켠다.
+    assert(rig.recorder.log.size() == 1);
+    assert(rig.recorder.log.front().channel == ActuatorChannel::CommonArm);
+    assert(rig.recorder.log.front().enabled);
+
+    rig.run(separationExitMs + 940 - rig.nowMs);
+    rig.sample.accelerationG = 3.0f;
+    rig.run(50);
+    assert(rig.machine.snapshot().sustainerIgnitionMs == 0);
+    const auto preIgnition = rig.machine.snapshot();
+    rig.sample.altitudeM = 500.0f;
+    rig.sample.verticalVelocityMps = 100.0f;
+    assert(rig.tick() == FlightState::Igniting);
+    const uint32_t ignitionMs = rig.nowMs;
+    const auto ignition = rig.machine.snapshot();
+    assert(ignition.sustainerIgnitionMs == ignitionMs);
+    assert(!ignition.sensor.barometerValid);
+    assert(ignition.sensor.altitudeM == preIgnition.sensor.altitudeM);
+    assert(ignition.sensor.barometerTimestampMs == preIgnition.sensor.barometerTimestampMs);
+    assert(ignition.sensor.verticalVelocityMps == 0.0f);
+    assert(ignition.maxAltitudeM == preIgnition.maxAltitudeM);
+
+    rig.run(480);
+    assert(rig.state() == FlightState::Boost);
+    rig.barometerFresh = false;
+    rig.sample.barometerTimestampMs = ignitionMs + 499;
+    rig.run(20);
+    assert(!rig.machine.snapshot().sensor.barometerValid);
+    assert(rig.machine.snapshot().maxAltitudeM == preIgnition.maxAltitudeM);
+
+    rig.sample.barometerTimestampMs = ignitionMs + 500;
+    rig.sample.altitudeM = 60.0f;
+    rig.sample.verticalVelocityMps = 2.0f;
+    assert(rig.tick() == FlightState::Boost);
+    const auto postIgnition = rig.machine.snapshot();
+    assert(postIgnition.sensor.barometerValid);
+    assert(postIgnition.sensor.altitudeM == 60.0f);
+    assert(postIgnition.sensor.verticalVelocityMps == 2.0f);
+    assert(postIgnition.maxAltitudeM == 60.0f);
+    expectFired(rig.recorder, ActuatorChannel::Heater1);
   }
 }
 
@@ -446,7 +540,6 @@ void testSustainerSeparationDiagnostics(bool confirmAtDeadline) {
   rig.tick(ControlCommand::Arm);
   rig.sample.accelerationG = 8.0f;
   rig.run(FlightConfig::kLaunchSamples * kDtMs);
-  const uint32_t launchMs = rig.nowMs;
   rig.sample.altitudeM = 45.0f;
   rig.run(500);
 
@@ -488,17 +581,18 @@ void testSustainerSeparationDiagnostics(bool confirmAtDeadline) {
   rig.run(40);
   assert(rig.state() == FlightState::Igniting);
   rig.sample.accelerationG = 2.99f;
-  rig.run(observeStartMs + 940 - rig.nowMs);
+  rig.run(observeStartMs + 1440 - rig.nowMs);
   if (confirmAtDeadline) rig.sample.accelerationG = 3.0f;
   rig.run(50);
   assert(rig.state() == FlightState::Igniting);
   assert(rig.machine.snapshot().sustainerIgnitionMs == 0);
   rig.tick();
   const auto snapshot = rig.machine.snapshot();
+  assert(snapshot.ignitionPermanentlyInhibited);
   if (confirmAtDeadline) {
     assert(snapshot.state == FlightState::Boost);
     assert(snapshot.reason == ReasonCode::IgnitionDetected);
-    assert(snapshot.sustainerIgnitionMs == observeStartMs + 1000);
+    assert(snapshot.sustainerIgnitionMs == observeStartMs + 1500);
   } else {
     assert(snapshot.state == FlightState::Recovery);
     assert(snapshot.reason == ReasonCode::NoIgnition);
@@ -507,17 +601,52 @@ void testSustainerSeparationDiagnostics(bool confirmAtDeadline) {
     assert(rig.state() == FlightState::Recovery);
     assert(rig.machine.snapshot().reason == ReasonCode::NoIgnition);
     assert(rig.machine.snapshot().sustainerIgnitionMs == 0);
+    assert(rig.machine.snapshot().ignitionPermanentlyInhibited);
   }
-  assert(rig.recorder.log.empty());
+  expectFired(rig.recorder, ActuatorChannel::Heater1);
   if (confirmAtDeadline) {
-    rig.run(launchMs + kSustainerApogeeTimeoutMs - rig.nowMs - kDtMs);
+    rig.run(snapshot.sustainerIgnitionMs + 2200 - rig.nowMs - kDtMs);
     assert(rig.state() == FlightState::Boost);
-    assert(rig.recorder.log.empty());
+    assert(rig.tick() == FlightState::Coast);
+    assert(rig.machine.snapshot().reason == ReasonCode::BoostTimeout);
+    assert(!rig.apogeePredictionM);
+
+    rig.barometerFresh = false;
+    rig.sample.barometerValid = true;
+    rig.sample.barometerTimestampMs = rig.nowMs + kDtMs;
+    rig.sample.altitudeM = 100.0f;
+    rig.sample.verticalVelocityMps = 19.6133f;
+    assert(rig.tick() == FlightState::Coast);
+    assert(rig.apogeePredictionM && std::abs(*rig.apogeePredictionM - 119.6133f) < 0.001f);
+    rig.tick();
+    assert(!rig.apogeePredictionM);
+
+    rig.sample.barometerTimestampMs = rig.nowMs + kDtMs;
+    rig.sample.verticalVelocityMps = -5.0f;
+    rig.tick();
+    assert(rig.apogeePredictionM == 100.0f);
+
+    rig.sample.barometerTimestampMs = rig.nowMs + kDtMs;
+    rig.sample.verticalVelocityMps = std::numeric_limits<float>::quiet_NaN();
+    rig.tick();
+    assert(!rig.apogeePredictionM);
+
+    rig.sample.barometerTimestampMs = rig.nowMs - 250;
+    rig.sample.verticalVelocityMps = 10.0f;
+    rig.tick();
+    assert(!rig.apogeePredictionM);
+    rig.sample.barometerTimestampMs = rig.nowMs + kDtMs;
+    rig.sample.barometerValid = false;
+    rig.tick();
+    assert(!rig.apogeePredictionM);
+
+    rig.run(snapshot.sustainerIgnitionMs + 12000 - rig.nowMs - kDtMs);
+    assert(rig.state() == FlightState::Coast);
     rig.tick();
     assert(rig.state() == FlightState::Apogee);
     assert(rig.machine.snapshot().reason == ReasonCode::ApogeeTimeout);
     rig.run(kSustainerApogeeDurationMs);
-    expectFired(rig.recorder, ActuatorChannel::Heater2);
+    expectFired(rig.recorder, ActuatorChannel::Heater2, 4);
   }
 }
 
@@ -713,6 +842,7 @@ int main() {
   testBoosterRecoveryTimeoutsWithoutSensors();
   testBoosterSingleCharge();
   testSustainerChute();
+  testSustainerLandingNeedsFreshStableAltitude();
   testApogeeTimeoutFiresWithoutBarometer();
   testSustainerRecoveryTimeout(false);
   testSustainerRecoveryTimeout(true);
