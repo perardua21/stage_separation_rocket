@@ -64,6 +64,7 @@ class FlightStateMachine {
   std::optional<uint32_t> fastDescentStartMs_;
   bool fastDescent_ = false;
   bool separationSeen_ = false;
+  PyroPermission pyroPermission_ = PyroPermission::Locked;
   bool heaterArmed_ = false;
   struct BarometerAltitude {
     uint32_t timestampMs;

@@ -24,9 +24,7 @@ constexpr uint8_t kE22Tx = 17;      // CPU_E22_UART_TX
 constexpr uint8_t kE22Rx = 18;      // CPU_E22_UART_RX
 constexpr uint8_t kBuzzer = 21;     // BUZZ_GPIO
 constexpr uint8_t kBatteryAdc = 1;  // CPU_BAT_ADC
-// J7 is open on stage 1 (booster) and shunted to GND on stage 2
-// (sustainer), per assembly_extra.csv and the handoff BOM.
-constexpr uint8_t kStageId = 2;     // STAGE_ID, LOW = sustainer
+constexpr uint8_t kStageId = 2;     // STAGE_ID, LOW = stage link connected
 constexpr uint8_t kHeater1 = 3;     // HEAT_IN1
 constexpr uint8_t kSdSck = 39;      // CPU_SD_SCK_GPIO
 constexpr uint8_t kSdMosi = 40;     // CPU_SD_MOSI_GPIO

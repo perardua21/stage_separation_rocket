@@ -74,6 +74,15 @@ enum class ActuatorChannel : uint8_t {
   CommonArm, // HEAT_ARM. 두 채널 공통 전원 스위치
 };
 
+enum class PyroPermission : uint8_t { Locked, Flight, RecoveryOnly };
+
+constexpr bool canEnablePyro(PyroPermission permission, ActuatorChannel channel) {
+  return channel != ActuatorChannel::None &&
+      (permission == PyroPermission::Flight ||
+       (permission == PyroPermission::RecoveryOnly &&
+        (channel == ActuatorChannel::CommonArm || channel == ActuatorChannel::Heater2)));
+}
+
 enum class BoosterBootCheck : uint8_t { Pending, Normal, Recovery, RecoveryChuteRequested };
 
 // Valid tilt is the angle in degrees between BNO085 -Y and upward vertical.
@@ -141,6 +150,7 @@ struct FlightSnapshot {
   ReasonCode reason = ReasonCode::None;
   SensorSample sensor{};
   float maxAltitudeM = 0.0f;
+  PyroPermission pyroPermission = PyroPermission::Locked;
   bool ignitionPermanentlyInhibited = true;
   bool separationSeen = false;
   bool heaterArmed = false;

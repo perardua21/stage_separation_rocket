@@ -40,7 +40,7 @@ class FlightControllerApp {
   PowerSenseTask powerSenseTask_{batteryHal_, channels_, stats_};
   FsmTask fsmTask_{kBuildRole, channels_, stats_, boosterFlightStore_};
   StageLinkTask stageLinkTask_{channels_, stats_};
-  ActuatorTask actuatorTask_{channels_, actuatorOutput_};
+  ActuatorTask actuatorTask_{channels_, stats_, actuatorOutput_};
   FlightLogTask flightLogTask_{kBuildRole, channels_, stats_};
   TelemetryTask telemetryTask_{kBuildRole, channels_, stats_};
   CommandTask commandTask_{channels_};

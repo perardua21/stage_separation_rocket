@@ -233,6 +233,7 @@ void testBoosterDeploysCh2Once() {
   rig.sample.verticalVelocityMps = 0.0f;
   rig.run(FlightConfig::kLandingWindowMs + 200);
   assert(rig.state() == FlightState::Ground);
+  assert(rig.machine.snapshot().pyroPermission == PyroPermission::Locked);
   rig.run(FlightConfig::kGroundLogMs);
   expectBoosterFired(rig.recorder);
 }
@@ -752,25 +753,20 @@ void testBoosterCoastDetectsApogeeFromFreshSamples() {
   expectBoosterFired(rig.recorder);
 }
 
-// ARM 하지 않으면 어떤 가속도에도 이륙으로 넘어가지 않는다.
-void testNoLaunchWhileSafe() {
-  Rig rig(VehicleRole::Booster);
-  rig.tick();
-  assert(rig.state() == FlightState::Safe);
+void testPyroPermissionFollowsArming(VehicleRole role) {
+  Rig rig(role);
+  assert(rig.machine.snapshot().pyroPermission == PyroPermission::Locked);
+  assert(rig.tick() == FlightState::Safe);
+  assert(rig.machine.snapshot().pyroPermission == PyroPermission::Locked);
   rig.sample.accelerationG = 12.0f;
   rig.run(2000);
   assert(rig.state() == FlightState::Safe);
+  rig.sample.accelerationG = 1.0f;
+  assert(rig.tick(ControlCommand::Arm) == FlightState::Armed);
+  assert(rig.machine.snapshot().pyroPermission == PyroPermission::Flight);
+  assert(rig.tick(ControlCommand::Disarm) == FlightState::Safe);
+  assert(rig.machine.snapshot().pyroPermission == PyroPermission::Locked);
   assert(rig.recorder.log.empty());
-}
-
-// Disarm 으로 Safe 로 되돌아간다.
-void testDisarm() {
-  Rig rig(VehicleRole::Booster);
-  rig.tick();
-  rig.tick(ControlCommand::Arm);
-  assert(rig.state() == FlightState::Armed);
-  rig.tick(ControlCommand::Disarm);
-  assert(rig.state() == FlightState::Safe);
 }
 
 void testBoosterDisarmsOnSensorFailure(bool imuFails) {
@@ -840,6 +836,11 @@ void testBoosterRebootRecovery(bool chuteAlreadyRequested) {
                                                       : BoosterBootCheck::Recovery;
   assert(rig.tick() == FlightState::Recovery);
   assert(rig.machine.snapshot().reason == ReasonCode::RebootRecovery);
+  const auto permission = rig.machine.snapshot().pyroPermission;
+  assert(permission == PyroPermission::RecoveryOnly);
+  assert(canEnablePyro(permission, ActuatorChannel::CommonArm));
+  assert(canEnablePyro(permission, ActuatorChannel::Heater2));
+  assert(!canEnablePyro(permission, ActuatorChannel::Heater1));
   assert(rig.machine.snapshot().maxAltitudeM == rig.sample.altitudeM);
   assert(rig.recorder.log.empty());
 
@@ -931,14 +932,13 @@ void testBoosterSeparationTiming(bool detectBurnout) {
 int main() {
   static_assert(!FlightConfig::boosterRestartRecoveryNeeded(19.99f));
   static_assert(FlightConfig::boosterRestartRecoveryNeeded(20.0f));
-  testNoLaunchWhileSafe();
   for (auto role : {VehicleRole::Booster, VehicleRole::Sustainer}) {
+    testPyroPermissionFollowsArming(role);
     testInitWaitsForPeripheralsAndReportsFailure(role);
     testFastDescentWarning(role);
   }
   testBoosterSeparationTiming(true);
   testBoosterSeparationTiming(false);
-  testDisarm();
   testBoosterDisarmsOnSensorFailure(true);
   testBoosterDisarmsOnSensorFailure(false);
   testBoosterRecoveryTimeoutsWithoutSensors();

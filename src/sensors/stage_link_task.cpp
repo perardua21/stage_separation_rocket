@@ -2,8 +2,8 @@
 
 #include <Arduino.h>
 
-#include "board_pins.h"
 #include "flight_config.h"
+#include "hal/stage_link_input.h"
 
 namespace {
 constexpr uint32_t kPeriodMs = 10;
@@ -20,28 +20,14 @@ void StageLinkTask::entry(void* context) {
 }
 
 void StageLinkTask::run() {
-  // 부팅 확인. 이 시간 내내 LOW 여야 두 단이 실제로 붙어 있는 것이다.
-  bool linkPresent = true;
-  const uint32_t checkStartMs = millis();
-  while (millis() - checkStartMs < FlightConfig::kStageLinkBootCheckMs) {
-    if (digitalRead(BoardPins::kStageId) == HIGH) {
-      linkPresent = false;
-      break;
-    }
-    vTaskDelay(pdMS_TO_TICKS(10));
-  }
-
-  stats_.stageLinkPresentAtBoot = linkPresent;
-  if (!linkPresent) {
-    // 벤치에서 점퍼 없이 돌리는 정상적인 상황이기도 하다. 다만 발사 전
-    // 점검에서는 이 메시지가 보이면 안 된다.
-    Serial.println(
-        "[SEP] J7 is HIGH at boot: stage link NOT connected. "
-        "Separation detection DISABLED. (bench ok / pre-flight NOT ok)");
+  if (!checkStageLinkAtBoot()) {
+    stats_.stageLinkStartup = RuntimeStats::Startup::Failed;
+    Serial.println("[SEP] J7 not connected at boot; SAFE entry blocked");
     // 감지기를 켜지 않는다. 핀이 이미 HIGH 라 켜면 즉시 분리로 래치된다.
     for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
   }
 
+  stats_.stageLinkStartup = RuntimeStats::Startup::Ready;
   Serial.println("[SEP] stage link connected (J7 LOW); detector armed");
 
   bool latched = false;
@@ -54,7 +40,7 @@ void StageLinkTask::run() {
     const uint32_t nowMs = millis();
 
     if (!latched) {
-      if (digitalRead(BoardPins::kStageId) == HIGH) {
+      if (!stageLinkConnected()) {
         if (highSinceMs == 0) highSinceMs = nowMs;
         if (nowMs - highSinceMs >= FlightConfig::kSeparationDebounceMs) {
           latched = true;

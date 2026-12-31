@@ -16,6 +16,7 @@ struct RuntimeStats {
   std::atomic<Startup> barometerStartup{Startup::Pending};
   std::atomic<Startup> sdStartup{Startup::Pending};
   std::atomic<Startup> radioStartup{Startup::Pending};
+  std::atomic<Startup> stageLinkStartup{Startup::Pending};
   volatile uint32_t droppedLogFrames = 0;
   volatile uint32_t droppedTelemetryFrames = 0;
   volatile uint32_t droppedSensorSamples = 0;
@@ -33,10 +34,7 @@ struct RuntimeStats {
   // FSM 이 매 주기 갱신한다. BuzzerTask 가 상태별 소리를 내는 데 쓴다.
   // 지상국이 없으므로 소리가 유일한 상태 표시 수단이다.
   volatile uint8_t currentState = static_cast<uint8_t>(FlightState::Init);
-
-  // StageLinkTask 가 부팅 점검 결과를 남긴다. 텔레메트리에 실려 나가므로
-  // 지상국에서 "점퍼 꽂는 것을 잊었는지"를 발사 전에 확인할 수 있다.
-  volatile bool stageLinkPresentAtBoot = false;
+  std::atomic<PyroPermission> pyroPermission{PyroPermission::Locked};
 
   // 화약이 터지는 순간 전원 레일이 얼마나 출렁이는지 보려면 10 Hz 로는
   // 부족하다. FSM 이 Apogee 구간에서 세우고, PowerSenseTask 가 100 Hz 로

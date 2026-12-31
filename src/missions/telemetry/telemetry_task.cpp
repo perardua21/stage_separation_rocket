@@ -51,7 +51,7 @@ void TelemetryTask::sendTelemetry(const FlightSnapshot& frame) {
       frame.state != FlightState::Fault) {
     payload.flags |= StatusFlag::kArmed;
   }
-  if (stats_.stageLinkPresentAtBoot) {
+  if (stats_.stageLinkStartup == RuntimeStats::Startup::Ready) {
     payload.flags |= StatusFlag::kStageLinkPresentAtBoot;
   }
   if (frame.fastDescent) payload.flags |= StatusFlag::kFastDescent;

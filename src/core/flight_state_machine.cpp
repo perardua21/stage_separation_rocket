@@ -81,6 +81,15 @@ void FlightStateMachine::transition(StateMachineUpdate& update,
   if (state_ == next) return;
   // A sample stamped on the exit tick may have been acquired before the transition.
   if (state_ == FlightState::Separated) sustainerBarometerResumeMs_ = nowMs + 1;
+  if (next == FlightState::Armed) {
+    pyroPermission_ = PyroPermission::Flight;
+  } else if (role_ == VehicleRole::Booster && state_ == FlightState::Init &&
+             next == FlightState::Recovery && reason == ReasonCode::RebootRecovery) {
+    // The restored flight record was saved on entry to Launch after arming.
+    pyroPermission_ = PyroPermission::RecoveryOnly;
+  } else if (next == FlightState::Safe || next == FlightState::Fault || next == FlightState::Ground) {
+    pyroPermission_ = PyroPermission::Locked;
+  }
   state_ = next;
   reason_ = reason;
   launchCount_ = 0;
@@ -203,7 +212,8 @@ void FlightStateMachine::updateLanding(StateMachineUpdate& update,
 void FlightStateMachine::commandActuator(StateMachineUpdate& update,
                                          ActuatorChannel channel, bool enabled,
                                          uint32_t nowMs) {
-  if (sustainerIgnitionPermanentlyInhibited_ && channel == ActuatorChannel::Heater1 && enabled) {
+  if (enabled && (!canEnablePyro(pyroPermission_, channel) ||
+                  (sustainerIgnitionPermanentlyInhibited_ && channel == ActuatorChannel::Heater1))) {
     return;
   }
   update.actuatorCommandValid = true;
@@ -223,7 +233,7 @@ void FlightStateMachine::runDeploySequence(StateMachineUpdate& update,
   const uint32_t sinceStep = now - deployStepMs_;
   switch (deployStep_) {
     case DeployStep::BeforeArm:
-      if (sinceStep < delayBeforeArmMs) return;
+      if (sinceStep < delayBeforeArmMs || !canEnablePyro(pyroPermission_, primary)) return;
       advanceDeployStep(DeployStep::ArmSettling, now);
       heaterArmed_ = true;
       commandActuator(update, ActuatorChannel::CommonArm, true, now);
@@ -266,6 +276,7 @@ FlightSnapshot FlightStateMachine::snapshot() const {
   result.reason = reason_;
   result.sensor = lastSample_;
   result.maxAltitudeM = maxAltitudeM_;
+  result.pyroPermission = pyroPermission_;
   result.ignitionPermanentlyInhibited = role_ == VehicleRole::Booster ||
       sustainerIgnitionPermanentlyInhibited_;
   result.separationSeen = separationSeen_;

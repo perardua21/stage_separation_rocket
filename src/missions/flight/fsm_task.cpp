@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "board_pins.h"
+#include "hal/stage_link_input.h"
 #include "missions/logging/flight_log_task.h"
 
 namespace {
@@ -78,19 +79,24 @@ void FsmTask::run() {
         : (initializing || watchSustainerRecovery) ? pdMS_TO_TICKS(100) : portMAX_DELAY;
     const bool received = xQueueReceive(channels_.sensor, &message, wait) == pdTRUE;
     const bool receivedBarometer = received && message.source == SensorSource::Barometer;
+    const bool receivedStageLink = received && message.source == SensorSource::StageLink;
     if (initializing) {
       using Startup = RuntimeStats::Startup;
       const Startup imu = stats_.imuStartup;
       const Startup barometer = stats_.barometerStartup;
       const Startup sd = stats_.sdStartup;
       const Startup radio = stats_.radioStartup;
+      const Startup stageLink = stats_.stageLinkStartup;
+      const bool separated = sample.separationDetected || (receivedStageLink && message.separationDetected);
       sample.peripheralsReady = (sd == Startup::Ready || sd == Startup::Skipped) &&
-                                radio == Startup::Ready;
+          radio == Startup::Ready &&
+          stageLink == Startup::Ready && !separated && stageLinkConnected();
       if (isBooster && receivedBarometer) sample.boosterBootCheck = message.boosterBootCheck;
       const bool bootCheckPending = isBooster && sample.boosterBootCheck == BoosterBootCheck::Pending &&
           barometer != Startup::Failed;
       sample.initializationFailed = !bootCheckPending &&
-          (imu == Startup::Failed || barometer == Startup::Failed || sd == Startup::Failed);
+          (imu == Startup::Failed || barometer == Startup::Failed || sd == Startup::Failed ||
+           stageLink == Startup::Failed || separated);
     }
     const bool reportingStartupFailure = initializing && sample.initializationFailed && !receivedBarometer;
     bool evaluate = reportingStartupFailure;
@@ -98,7 +104,7 @@ void FsmTask::run() {
       sample.timestampMs = millis();
     } else if (received && message.source == SensorSource::Power) {
       if (message.valid) sample.batteryV = message.batteryV;
-    } else if (received && message.source == SensorSource::StageLink) {
+    } else if (receivedStageLink) {
       // 단방향 래치. 한 번 true 가 되면 내려가지 않는다.
       if (message.separationDetected && !sample.separationDetected) {
         sample.separationDetected = true;
@@ -194,6 +200,7 @@ void FsmTask::run() {
     StateMachineUpdate update = machine_.step(sample, pending);
     update.snapshot.droppedLogFrames = stats_.droppedLogFrames;
     update.snapshot.droppedTelemetryFrames = stats_.droppedTelemetryFrames;
+    stats_.pyroPermission = update.snapshot.pyroPermission;
     stats_.currentState = static_cast<uint8_t>(update.snapshot.state);
     // 화약이 터지는 구간에서는 배터리 레일을 100 Hz 로 받는다. 전압이
     // 얼마나 내려앉는지가 재설계 판단 근거가 된다.

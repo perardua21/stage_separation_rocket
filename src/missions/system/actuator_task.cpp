@@ -13,7 +13,13 @@ void ActuatorTask::run() {
   output_.allOff();
   ActuatorCommand command;
   for (;;) {
-    if (xQueueReceive(channels_.actuator, &command, portMAX_DELAY) == pdTRUE) {
+    const bool armed = output_.armed();
+    const TickType_t wait = armed ? pdMS_TO_TICKS(10) : portMAX_DELAY;
+    const bool received = xQueueReceive(channels_.actuator, &command, wait) == pdTRUE;
+    const PyroPermission permission = stats_.pyroPermission;
+    if (permission == PyroPermission::Locked) {
+      if (received || armed) output_.allOff();
+    } else if (received && (!command.enabled || canEnablePyro(permission, command.channel))) {
       output_.apply(command);
     }
   }
