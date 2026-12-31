@@ -103,7 +103,8 @@ void FlightStateMachine::transition(StateMachineUpdate& update,
   if (next == FlightState::Launch || next == FlightState::Ride) {
     launchMs_ = nowMs;
   }
-  if (next == FlightState::Separating && role_ == VehicleRole::Booster) {
+  if ((next == FlightState::Separating && role_ == VehicleRole::Booster) ||
+      next == FlightState::Separated) {
     advanceDeployStep(DeployStep::BeforeArm, nowMs);
   }
   if (next == FlightState::Coast && role_ == VehicleRole::Booster) {
@@ -113,7 +114,9 @@ void FlightStateMachine::transition(StateMachineUpdate& update,
   if (next == FlightState::Igniting) {
     sustainerIgnitionDetected_ = false;
     sustainerPreIgnitionAltitude_.reset();
-    advanceDeployStep(DeployStep::BeforeArm, nowMs);
+    sustainerIgnitingStartMs_ = nowMs;
+    sustainerAccelStartMs_.reset();
+    sustainerLastAccelMs_.reset();
   }
   if (role_ == VehicleRole::Sustainer &&
       (next == FlightState::Boost || next == FlightState::Recovery)) {

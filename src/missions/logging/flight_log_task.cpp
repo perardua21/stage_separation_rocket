@@ -2,13 +2,8 @@
 
 #include <LittleFS.h>
 
-#include "board_pins.h"
 #include "flight_config.h"
-
-#if defined(NURA_INDOOR_NO_SD) && NURA_INDOOR_NO_SD && \
-    defined(NURA_ENABLE_HEATER_OUTPUTS) && NURA_ENABLE_HEATER_OUTPUTS
-#error "The SD-free indoor test requires heater outputs to be disabled."
-#endif
+#include "hal/flight_sd.h"
 
 namespace {
 void writeFlightLogHeader(File& file) {
@@ -59,13 +54,7 @@ void FlightLogTask::run() {
   File file;
   File flashFile;
   File apogeeFile;
-#if defined(NURA_INDOOR_NO_SD) && NURA_INDOOR_NO_SD
-  Serial.println("[SD] skipped (INDOOR TEST; USB logs)");
-  stats_.sdStartup = RuntimeStats::Startup::Skipped;
-#else
-  sdSpi_.begin(BoardPins::kSdSck, BoardPins::kSdMiso, BoardPins::kSdMosi,
-               BoardPins::kSdCs);
-  const bool sdReady = SD.begin(BoardPins::kSdCs, sdSpi_, 16000000);
+  const bool sdReady = mountFlightSd(sdSpi_);
   Serial.printf("[SD] %s\n", sdReady ? "mounted" : "NOT MOUNTED");
   if (sdReady) {
     file = SD.open("/flight.csv", FILE_APPEND);
@@ -93,7 +82,6 @@ void FlightLogTask::run() {
   }
   stats_.sdStartup = file ? RuntimeStats::Startup::Ready
                           : RuntimeStats::Startup::Failed;
-#endif
 
   FlightSnapshot frame;
   uint32_t rowsSinceFlush = 0;

@@ -11,7 +11,7 @@
 // 큐로 넘기기에 적합하지 않은 소수의 교차 태스크 플래그를 모아 둔다. 모두
 // 한 태스크만 쓰고 한 태스크만 지우는 단일 워드라 락이 필요 없다.
 struct RuntimeStats {
-  enum class Startup : uint8_t { Pending, Ready, Failed, Skipped };
+  enum class Startup : uint8_t { Pending, Ready, Failed };
   std::atomic<Startup> imuStartup{Startup::Pending};
   std::atomic<Startup> barometerStartup{Startup::Pending};
   std::atomic<Startup> sdStartup{Startup::Pending};

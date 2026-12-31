@@ -448,7 +448,18 @@ void testSustainerSeparationTransition() {
     rig.sample.tiltDeg = 19.0f;
     assert(rig.tick() == FlightState::Separated);
     const uint32_t beforeTestMs = test.sinceSeparationMs - kDtMs;
-    rig.run(beforeTestMs > 1490 ? 1490 : beforeTestMs);
+    const bool preparesIgnition = test.expected == FlightState::Igniting || test.sinceSeparationMs == 490;
+    const uint32_t prepareMs = test.sinceSeparationMs == 1500 ? 1400 : 400;
+    if (preparesIgnition) {
+      rig.run(prepareMs - kDtMs);
+      assert(rig.recorder.log.empty());
+      rig.sample.integratedVelocityMps = test.velocityMps;
+      assert(rig.tick() == FlightState::Separated);
+      assert(rig.recorder.log.size() == 1);
+      assert(rig.recorder.log[0].channel == ActuatorChannel::CommonArm && rig.recorder.log[0].enabled);
+      assert(rig.recorder.log[0].ms == rig.sample.separationTimestampMs + prepareMs);
+    }
+    rig.run(rig.sample.separationTimestampMs + (beforeTestMs > 1490 ? 1490 : beforeTestMs) - rig.nowMs);
     assert(rig.state() == FlightState::Separated);
 
     // Model a missed deadline sample in the 1510 ms case.
@@ -466,7 +477,14 @@ void testSustainerSeparationTransition() {
       assert(rig.machine.snapshot().reason == test.reason);
       assert(rig.machine.snapshot().ignitionPermanentlyInhibited);
     }
-    assert(rig.recorder.log.empty());
+    if (test.expected == FlightState::Igniting) {
+      assert(rig.recorder.log.size() == 2);
+      assert(rig.recorder.log[1].channel == ActuatorChannel::Heater1 && rig.recorder.log[1].enabled);
+      assert(rig.recorder.log[1].ms == rig.sample.separationTimestampMs + test.sinceSeparationMs);
+      assert(rig.recorder.log[1].ms - rig.recorder.log[0].ms == FlightConfig::kHeaterArmSettleMs);
+    } else {
+      assert(rig.recorder.log.size() == (preparesIgnition ? 1u : 0u));
+    }
   }
 }
 
@@ -537,10 +555,12 @@ void testSustainerBarometerLockout() {
       assert(rig.recorder.log.empty());
       continue;
     }
-    // 기압이 재개되기 전에 점화 시퀀스는 공통 전원을 켠다.
-    assert(rig.recorder.log.size() == 1);
+    // 기압 락아웃이 풀리기 전에 공통 전원과 CH1 요청을 이미 발생시켰다.
+    assert(rig.recorder.log.size() == 2);
     assert(rig.recorder.log.front().channel == ActuatorChannel::CommonArm);
     assert(rig.recorder.log.front().enabled);
+    assert(rig.recorder.log.back().channel == ActuatorChannel::Heater1);
+    assert(rig.recorder.log.back().ms == separationExitMs);
 
     rig.run(separationExitMs + 940 - rig.nowMs);
     rig.sample.accelerationG = 3.0f;
@@ -578,6 +598,49 @@ void testSustainerBarometerLockout() {
     assert(postIgnition.maxAltitudeM == 60.0f);
     expectFired(rig.recorder, ActuatorChannel::Heater1);
   }
+}
+
+void testSustainerCancelsIgnitionPreparation(bool excessiveTilt) {
+  Rig rig(VehicleRole::Sustainer);
+  rig.tick();
+  rig.tick(ControlCommand::Arm);
+  rig.sample.accelerationG = 8.0f;
+  rig.run(FlightConfig::kLaunchSamples * kDtMs);
+  rig.sample.altitudeM = 45.0f;
+  rig.run(500);
+
+  rig.sample.separationDetected = true;
+  const uint32_t separationMs = rig.nowMs + kDtMs;
+  rig.sample.separationTimestampMs = separationMs;
+  rig.sample.tiltDeg = 19.0f;
+  rig.sample.integratedVelocityMps = 31.0f;
+  assert(rig.tick() == FlightState::Separated);
+  rig.run(490);
+  assert(rig.recorder.log.size() == 1 && rig.recorder.armed());
+  assert(rig.recorder.log[0].ms == separationMs + 400);
+
+  if (excessiveTilt) rig.sample.tiltDeg = 20.0f;
+  else rig.sample.integratedVelocityMps = 30.0f;
+  assert(rig.tick() == (excessiveTilt ? FlightState::Recovery : FlightState::Separated));
+  assert(rig.recorder.log.size() == 2 && !rig.recorder.armed());
+  assert(rig.recorder.log[1].channel == ActuatorChannel::CommonArm && !rig.recorder.log[1].enabled);
+
+  rig.sample.tiltDeg = 19.0f;
+  rig.sample.integratedVelocityMps = 31.0f;
+  if (excessiveTilt) {
+    rig.run(500);
+    assert(rig.state() == FlightState::Recovery);
+    assert(rig.recorder.log.size() == 2);
+    return;
+  }
+
+  assert(rig.tick() == FlightState::Separated);
+  rig.run(FlightConfig::kHeaterArmSettleMs - kDtMs);
+  assert(rig.recorder.log.size() == 3);
+  assert(rig.tick() == FlightState::Igniting);
+  assert(rig.recorder.log.size() == 4);
+  assert(rig.recorder.log[3].channel == ActuatorChannel::Heater1 && rig.recorder.log[3].enabled);
+  assert(rig.recorder.log[3].ms == separationMs + 610);
 }
 
 void testSustainerSeparationDiagnostics(bool confirmAtDeadline) {
@@ -952,6 +1015,8 @@ int main() {
   testSustainerRecoveryTimeout(true);
   testSustainerSeparationTransition();
   testSustainerBarometerLockout();
+  testSustainerCancelsIgnitionPreparation(false);
+  testSustainerCancelsIgnitionPreparation(true);
   testSustainerSeparationDiagnostics(false);
   testSustainerSeparationDiagnostics(true);
   testNoFalseLandingWithoutBarometer();

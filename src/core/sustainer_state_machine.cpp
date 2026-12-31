@@ -14,6 +14,7 @@ constexpr float kSustainerFastDescentMps = 15.0f;
 constexpr uint32_t kSustainerFastDescentConfirmMs = 1000;
 constexpr uint32_t kSeparationDiagnosticMinMs = 500;
 constexpr uint32_t kSeparationDiagnosticMaxMs = 1500;
+static_assert(kSeparationDiagnosticMinMs >= FlightConfig::kHeaterArmSettleMs);
 constexpr uint32_t kSustainerBarometerMaxAgeMs = 250;
 constexpr float kSeparationDiagnosticTiltDeg = 20.0f;
 constexpr float kSeparationDiagnosticVelocityMps = 30.0f;
@@ -123,16 +124,24 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
     case FlightState::Separated: {
       recordSustainerSeparation(update, sample);
       const auto& diagnostic = *sustainerSeparation_;
-      const bool canObserveIgnition = !sustainerIgnitionPermanentlyInhibited_ &&
-          diagnostic.withinWindow && diagnostic.afterMinDelay && diagnostic.tiltOk &&
-          diagnostic.velocityOk && diagnostic.altitudeOk;
+      const uint32_t sinceSeparationMs = now - diagnostic.separationMs;
+      const bool imuFresh = sample.imuValid && now - sample.imuTimestampMs <= kSustainerImuMaxGapMs;
+      const bool canPrepare = !sustainerIgnitionPermanentlyInhibited_ && diagnostic.withinWindow &&
+          imuFresh && diagnostic.tiltOk && diagnostic.velocityOk && diagnostic.altitudeOk;
+      const bool canIgnite = canPrepare && diagnostic.afterMinDelay &&
+          deployStep_ == DeployStep::ArmSettling &&
+          elapsed(now, deployStepMs_, FlightConfig::kHeaterArmSettleMs);
+
+      FlightState next = FlightState::Separated;
+      ReasonCode reason = ReasonCode::None;
       if (sample.imuValid && std::isfinite(sample.tiltDeg) &&
           sample.tiltDeg >= kSeparationDiagnosticTiltDeg) {
-        transition(update, FlightState::Recovery, ReasonCode::Tilt, now);
-      } else if (!canObserveIgnition &&
-                 elapsed(now, diagnostic.separationMs, kSeparationDiagnosticMaxMs)) {
-        ReasonCode reason = ReasonCode::SeparationWindowExpired;
-        if (!diagnostic.tiltOk) {
+        next = FlightState::Recovery;
+        reason = ReasonCode::Tilt;
+      } else if (!canIgnite && sinceSeparationMs >= kSeparationDiagnosticMaxMs) {
+        next = FlightState::Recovery;
+        reason = ReasonCode::SeparationWindowExpired;
+        if (!imuFresh || !diagnostic.tiltOk) {
           reason = ReasonCode::ImuInvalid;
         } else if (!diagnostic.velocityOk) {
           reason = ReasonCode::LowVelocity;
@@ -141,31 +150,40 @@ void FlightStateMachine::stepSustainer(StateMachineUpdate& update,
         } else if (!diagnostic.altitudeOk) {
           reason = ReasonCode::LowAltitude;
         }
-        transition(update, FlightState::Recovery, reason, now);
       } else if (elapsed(now, launchMs_, kSustainerApogeeTimeoutFromLaunchMs)) {
-        transition(update, FlightState::Apogee, ReasonCode::ApogeeTimeout, now);
-      } else if (canObserveIgnition) {
-        // if (sample.imuTimestampMs == now && hasSustainerIgnitionAcceleration(sample)) {
-        //   sustainerAccelStartMs_ = now;
-        //   sustainerLastAccelMs_ = now;
-        // }
-        sustainerIgnitingStartMs_ = now;
-        sustainerAccelStartMs_.reset();
-        sustainerLastAccelMs_.reset();
+        next = FlightState::Apogee;
+        reason = ReasonCode::ApogeeTimeout;
+      }
 
+      if (next != FlightState::Separated || !canPrepare) {
+        if (deployStep_ == DeployStep::ArmSettling) {
+          heaterArmed_ = false;
+          commandActuator(update, ActuatorChannel::CommonArm, false, now);
+          advanceDeployStep(DeployStep::BeforeArm, now);
+        }
+        if (next != FlightState::Separated) transition(update, next, reason, now);
+        break;
+      }
+      if (canIgnite) {
+        runDeploySequence(update, now, ActuatorChannel::Heater1, 0);
         transition(update, FlightState::Igniting, ReasonCode::None, now);
+      } else if (deployStep_ == DeployStep::BeforeArm &&
+                 sinceSeparationMs >= kSeparationDiagnosticMinMs - FlightConfig::kHeaterArmSettleMs &&
+                 sinceSeparationMs <= kSeparationDiagnosticMaxMs - FlightConfig::kHeaterArmSettleMs) {
+        // CH1은 계속 OFF인 채로 공통 전원만 먼저 안정화한다.
+        runDeploySequence(update, now, ActuatorChannel::Heater1, 0);
       }
       break;
     }
 
     case FlightState::Igniting: {
-      if (elapsed(now, launchMs_, kSustainerApogeeTimeoutFromLaunchMs)) {
-        transition(update, FlightState::Apogee, ReasonCode::ApogeeTimeout, now);
-        break;
-      }
-
       if (deployStep_ != DeployStep::Complete) {
         runDeploySequence(update, now, ActuatorChannel::Heater1, 0);
+      }
+      if (deployStep_ == DeployStep::Complete &&
+          elapsed(now, launchMs_, kSustainerApogeeTimeoutFromLaunchMs)) {
+        transition(update, FlightState::Apogee, ReasonCode::ApogeeTimeout, now);
+        break;
       }
 
       const uint32_t observeMs = now - sustainerIgnitingStartMs_;

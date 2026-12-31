@@ -88,8 +88,7 @@ void FsmTask::run() {
       const Startup radio = stats_.radioStartup;
       const Startup stageLink = stats_.stageLinkStartup;
       const bool separated = sample.separationDetected || (receivedStageLink && message.separationDetected);
-      sample.peripheralsReady = (sd == Startup::Ready || sd == Startup::Skipped) &&
-          radio == Startup::Ready &&
+      sample.peripheralsReady = sd == Startup::Ready && radio == Startup::Ready &&
           stageLink == Startup::Ready && !separated && stageLinkConnected();
       if (isBooster && receivedBarometer) sample.boosterBootCheck = message.boosterBootCheck;
       const bool bootCheckPending = isBooster && sample.boosterBootCheck == BoosterBootCheck::Pending &&

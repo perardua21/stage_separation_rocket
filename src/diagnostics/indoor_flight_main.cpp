@@ -13,6 +13,7 @@
 #include "core/flight_state_machine.h"
 #include "flight_config.h"
 #include "hal/flight_actuator_output.h"
+#include "hal/flight_sd.h"
 #include "vehicle_role_config.h"
 
 #if !defined(NURA_BENCH_SAFE) || defined(NURA_FLIGHT_OUTPUTS_VALIDATED)
@@ -32,6 +33,7 @@ constexpr uint32_t kBarometerPeriodMs = 50;
 
 FlightStateMachine machine(kBuildRole);
 FlightActuatorOutput blockedOutput;
+SPIClass sdSpi(HSPI);
 SensorSample sample;
 uint32_t launchMs = 0;
 
@@ -69,14 +71,18 @@ bool advanceUntil(FlightState expected, uint32_t budgetMs) {
   return false;
 }
 
-void resetSimulation() {
+void initializeSimulation() {
   machine = FlightStateMachine(kBuildRole);
   sample = {};
   launchMs = 0;
   sample.imuValid = true;
   sample.barometerValid = true;
   sample.tiltDeg = 10.0f;
-  step();
+  const bool sdReady = mountFlightSd(sdSpi);
+  if (sdReady) SD.end();
+  Serial.println(sdReady ? "[SD] mounted" : "[SD] NOT MOUNTED; insert card and type reset");
+  sample.peripheralsReady = sdReady;
+  sample.initializationFailed = !sample.peripheralsReady;
 }
 
 #if defined(NURA_ROLE_BOOSTER)
@@ -116,9 +122,6 @@ bool restoreRebootTest() {
   }
 
   rebootTestReading = RebootTestReading{groundAltitudeM, rebootAltitudeM, relativeAltitudeM};
-  sample.imuValid = true;
-  sample.barometerValid = true;
-  sample.tiltDeg = 10.0f;
   if (FlightConfig::boosterRestartRecoveryNeeded(relativeAltitudeM)) {
     sample.altitudeM = relativeAltitudeM;
     sample.boosterBootCheck = BoosterBootCheck::Recovery;
@@ -261,7 +264,8 @@ bool executeCommand(const String& command) {
 #if defined(NURA_ROLE_BOOSTER)
     rebootTestReading.reset();
 #endif
-    resetSimulation();
+    initializeSimulation();
+    step();
   } else if (command == "run" && state() == FlightState::Safe) {
     step(ControlCommand::Arm);
     if (!launch()) return false;
@@ -299,11 +303,12 @@ void setup() {
   Serial.printf("\n%s | USB sensor simulation | OUTPUTS: %s | buzzer: MUTED\n",
                 NURA_ROLE_NAME, FlightActuatorOutput::modeName());
   showHelp();
+  initializeSimulation();
 #if defined(NURA_ROLE_BOOSTER)
   rebootStorageReady = rebootPreferences.begin(kBenchNamespace);
   if (restoreRebootTest()) return;
 #endif
-  resetSimulation();
+  step();
 }
 
 void loop() {
