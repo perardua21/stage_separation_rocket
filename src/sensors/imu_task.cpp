@@ -13,6 +13,8 @@ constexpr float kGravityMps2 = 9.80665f;
 struct Vec3 { float x; float y; float z; };
 struct Quaternion { float w; float x; float y; float z; };
 
+constexpr Vec3 kNoseAxis{0.0f, -1.0f, 0.0f};
+
 Vec3 rotate(const Quaternion& q, const Vec3& v) {
   const Vec3 t{2.0f * (q.y * v.z - q.z * v.y),
                2.0f * (q.z * v.x - q.x * v.z),
@@ -28,7 +30,7 @@ float dot(const Vec3& a, const Vec3& b) {
 float norm(const Vec3& v) { return sqrtf(dot(v, v)); }
 Vec3 normalized(const Vec3& v) {
   const float length = norm(v);
-  return length < 0.001f ? Vec3{1.0f, 0.0f, 0.0f}
+  return length < 0.001f ? kNoseAxis
                          : Vec3{v.x / length, v.y / length, v.z / length};
 }
 // Estimate upward vertical from a stationary accelerometer window.
@@ -70,10 +72,9 @@ struct Window {
 }  // namespace mount_tilt
 
 namespace tilt {
-struct Vec { float x, y, z; };
+using Vec = Vec3;
 struct Quat { float w, x, y, z; };
 
-float dot(Vec a, Vec b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
 Vec cross(Vec a, Vec b) {
   return {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
 }
@@ -91,7 +92,7 @@ Vec rotate(Quat q, Vec v) {
           v.z + 2*(q.w*c.z+d.z)};
 }
 float mountAngle(Quat q, Vec up) {
-  const Vec mount = rotate(q, {0, -1, 0});
+  const Vec mount = rotate(q, kNoseAxis);
   const Vec c = cross(mount, up);
   return std::atan2(std::sqrt(dot(c,c)), dot(mount,up)) * 57.2957795f;
 }
@@ -113,7 +114,7 @@ void ImuTask::run() {
   const uint32_t baselineStartMs = millis();
   uint32_t lastSampleMs = baselineStartMs;
   Quaternion orientation{1.0f, 0.0f, 0.0f, 0.0f};
-  Vec3 launchVerticalWorld{1.0f, 0.0f, 0.0f};
+  Vec3 launchVerticalWorld{};
   bool launchReferenceCaptured = false;
   float integratedVelocityMps = 0.0f;
   mount_tilt::Window tiltWindow;
@@ -137,8 +138,7 @@ void ImuTask::run() {
                      reading.quaternionY, reading.quaternionZ};
       if (reading.orientationValid && !launchReferenceCaptured &&
           nowMs - baselineStartMs >= kBaselineDurationMs) {
-        launchVerticalWorld =
-            normalized(rotate(orientation, {1.0f, 0.0f, 0.0f}));
+        launchVerticalWorld = normalized(rotate(orientation, kNoseAxis));
         launchReferenceCaptured = true;
       }
 
@@ -189,7 +189,7 @@ void ImuTask::run() {
         if (!tiltReferenceReady && !tiltReferenceLost && tiltOrientationValid &&
             millis() - tiltOrientationRxMs <= 150) {
           tilt::Vec up{tiltWindow.sum[0], tiltWindow.sum[1], tiltWindow.sum[2]};
-          const float length = sqrtf(tilt::dot(up, up));
+          const float length = norm(up);
           up = {up.x / length, up.y / length, up.z / length};
           tiltUp = tilt::rotate(tiltOrientation, up);
           tiltReferenceReady = true;
